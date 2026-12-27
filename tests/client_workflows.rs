@@ -1,6 +1,7 @@
 // Exercise the actual command parser, output streams and files in a private HOME.
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
@@ -19,6 +20,90 @@ fn invoke(root: &Path, dir: &Path, args: &[&str], success: bool) -> String {
 
 fn query(root: &Path, args: &[&str]) -> Value {
     serde_json::from_str(&invoke(root, root, args, true)).unwrap()
+}
+
+#[test]
+fn import_export_preserves_client_overrides_and_protects_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut zip = zip::ZipWriter::new(fs::File::create(root.join("input.mrpack")).unwrap());
+    let index=json!({"formatVersion":1,"game":"minecraft","versionId":"1","name":"local","dependencies":{"minecraft":"1.21.1"},"files":[]}).to_string();
+    for (path, data) in [
+        ("modrinth.index.json", index.as_str()),
+        ("overrides/mods/common.jar", "both"),
+        ("overrides/mods/a.jar", "shared"),
+        ("client-overrides/mods/a.jar", "client"),
+        ("client-overrides/mods/only.jar", "only"),
+        ("overrides/config/shared.txt", "shared"),
+        ("client-overrides/config/client.cfg", "client"),
+        ("client-overrides/config/.user/settings.txt", "private"),
+        ("client-overrides/config/a.bak", "backup"),
+        ("overrides/user_jvm_args.txt", "client JVM options"),
+        ("client-overrides/options.txt", "options"),
+        ("overrides/extra/data.bin", "keep"),
+    ] {
+        zip.start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    invoke(root, root, &["install", "input.mrpack"], true);
+    fs::write(root.join("config/client.cfg"), "edited").unwrap();
+    invoke(root, root, &["export", "-o", "output.mrpack"], true);
+    let zip = zip::ZipArchive::new(fs::File::open(root.join("output.mrpack")).unwrap()).unwrap();
+    let names = zip.file_names().collect::<Vec<_>>();
+    assert!(names.contains(&"overrides/mods/common.jar"));
+    for path in ["config/client.cfg", "options.txt"] {
+        assert!(
+            names.contains(&format!("client-overrides/{path}").as_str()),
+            "{names:?}"
+        );
+        assert!(!names.contains(&format!("overrides/{path}").as_str()));
+    }
+    assert!(names.contains(&"overrides/extra/data.bin"));
+    let result = Command::new(env!("CARGO_BIN_EXE_mcvx"))
+        .current_dir(root)
+        .env("HOME", root)
+        .env_remove("CURSEFORGE_API_KEY")
+        .args(["export", "-o", "server.tar.gz"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(
+        fs::File::open(root.join("server.tar.gz")).unwrap(),
+    ));
+    let server_files = archive
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().into_owned())
+        .collect::<Vec<_>>();
+    assert!(server_files.contains(&"extra/data.bin".into()));
+    assert!(server_files.contains(&"config/shared.txt".into()));
+    assert!(!server_files.contains(&"config/client.cfg".into()));
+    for excluded in [
+        "config/.user/settings.txt",
+        "config/a.bak",
+        "user_jvm_args.txt",
+    ] {
+        assert!(!server_files.contains(&excluded.into()), "{server_files:?}");
+    }
+    for file in ["a.jar", "only.jar"] {
+        assert!(
+            names.contains(&format!("client-overrides/mods/{file}").as_str()),
+            "{names:?}"
+        );
+        assert!(!names.contains(&format!("overrides/mods/{file}").as_str()));
+    }
+    for path in ["mcv.toml", "mcv.lock", "mods/common.jar", "extra/data.bin"] {
+        let before = fs::read(root.join(path)).unwrap();
+        invoke(root, root, &["export", "-o", path], false);
+        assert_eq!(fs::read(root.join(path)).unwrap(), before);
+    }
+    let output = root.join("output.mrpack");
+    let before = fs::read(&output).unwrap();
+    fs::write(root.join("mods/only.jar"), b"changed").unwrap();
+    invoke(root, root, &["export", "-o", "output.mrpack"], false);
+    assert_eq!(fs::read(output).unwrap(), before);
 }
 
 #[test]
@@ -110,6 +195,36 @@ fn selectors_reuse_only_the_matching_concrete_resolution() {
         );
         invoke(root, root, &["sync", "--locked", "--dry-run"], false);
     }
+}
+
+#[test]
+fn unfinished_transaction_blocks_mutation_and_stale_targets_block_exports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(root, root, &["init", "--mc", "1.21.1"], true);
+    let lock = "superseded=['mods/old.jar']\nversion=1\n[minecraft]\nid='1.20.1'\nsha1=''\n";
+    fs::write(root.join("mcv.lock"), lock).unwrap();
+    for exe in [env!("CARGO_BIN_EXE_mcv"), env!("CARGO_BIN_EXE_mcvx")] {
+        let result = Command::new(exe)
+            .current_dir(root)
+            .env("HOME", root)
+            .env_remove("CURSEFORGE_API_KEY")
+            .args(["export", "-o", "bundle"])
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success() && !root.join("bundle").exists(),
+            "{result:?}"
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("1.20.1"));
+    }
+    fs::create_dir(root.join("mods")).unwrap();
+    fs::write(root.join("mods/old.jar"), "old").unwrap();
+    fs::create_dir(root.join(".mcv-upgrade-pending")).unwrap();
+    invoke(root, root, &["sync"], false);
+    assert_eq!(fs::read_to_string(root.join("mcv.lock")).unwrap(), lock);
+    assert!(root.join("mods/old.jar").is_file());
+    assert!(!root.join(".mcvx.lock").exists());
 }
 
 #[test]

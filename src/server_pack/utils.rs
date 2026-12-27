@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
@@ -77,6 +77,121 @@ pub fn check_output_root(root: &Path) -> Result<()> {
 pub fn create_safe_output_root(root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)?;
     check_output_root(root)
+}
+
+/// Resolve existing directories (including benign /tmp aliases on macOS) and
+/// normalize not-yet-created descendants without creating anything.
+pub(crate) fn resolve_directory(path: &Path) -> Result<PathBuf> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => out.push(part.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => {
+                out.push(name);
+                match std::fs::symlink_metadata(&out) {
+                    Ok(_) => {
+                        out = std::fs::canonicalize(&out)?;
+                        check_output_root(&out)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Exporters may replace a previous archive, but never instance inputs. Resolve parent
+/// aliases before matching so that e.g. an output through a symlink into config/ fails.
+pub(crate) fn export_destination(
+    root: &Path,
+    dest: &Path,
+    lock: &crate::core::lock::Lock,
+) -> Result<PathBuf> {
+    let name = dest
+        .file_name()
+        .context("Export must name an output file")?;
+    let parent = dest.parent().context("Missing export parent directory")?;
+    let absolute = resolve_directory(parent)?.join(name);
+    match std::fs::symlink_metadata(&absolute) {
+        Ok(meta) if !meta.is_file() => bail!("Export destination must be a regular file"),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let root = root.canonicalize()?;
+    if let Ok(relative) = absolute.strip_prefix(&root) {
+        let key = relative.to_string_lossy().to_lowercase();
+        let overlaps = |path: &str| {
+            let path = path.to_lowercase();
+            Path::new(&key).starts_with(&path) || Path::new(&path).starts_with(&key)
+        };
+        let first = key.split('/').next().unwrap_or_default();
+        let inside_world = relative.ancestors().skip(1).any(|parent| {
+            !parent.as_os_str().is_empty() && root.join(parent).join("level.dat").exists()
+        });
+        if matches!(
+            first,
+            "mcv.toml"
+                | "mcv.lock"
+                | "mcv.toml.bak"
+                | "mcv.lock.bak"
+                | ".mcvx.lock"
+                | ".mcpacker.lock"
+                | ".mcv-pack-state.toml"
+                | ".mcvx-launch.toml"
+                | "config"
+                | "overrides"
+                | "client-overrides"
+                | "server-overrides"
+                | "mods"
+                | "resourcepacks"
+                | "shaderpacks"
+                | "options.txt"
+                | "saves"
+                | "world"
+                | "world_nether"
+                | "world_the_end"
+                | "libraries"
+                | "server.properties"
+                | "eula.txt"
+                | "user_jvm_args.txt"
+                | "run.sh"
+                | "run.bat"
+                | "start.sh"
+                | "start.bat"
+        ) || inside_world
+            || first.starts_with(UPGRADE_TRANSACTION_PREFIX)
+            || first.ends_with(".jar")
+            || lock.superseded.iter().any(|p| overlaps(p))
+            || crate::mc::modpack::owns_pack_path(&root, relative)?
+        {
+            bail!(
+                "Export output overlaps instance data: {}",
+                relative.display()
+            );
+        }
+        for entry in &lock.mods {
+            if overlaps(&entry.relative_path()?.to_string_lossy()) {
+                bail!(
+                    "Export output overlaps a locked file: {}",
+                    relative.display()
+                );
+            }
+        }
+    }
+    Ok(absolute)
 }
 
 /// Resolve a relative file inside an existing output directory without changing the disk.

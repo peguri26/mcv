@@ -50,6 +50,7 @@ pub async fn run(output: Option<&str>, include_saves: bool) -> Result<()> {
     let dir = std::env::current_dir()?;
     let inst = Instance::load(&dir)?;
     let lock = Lock::load(&dir)?;
+    crate::mc::plan::check_declaration(&inst, &lock)?;
     let cfg = crate::core::config::Config::load()?;
     let dl = crate::net::download::Downloader::new(&cfg);
 
@@ -60,6 +61,7 @@ pub async fn run(output: Option<&str>, include_saves: bool) -> Result<()> {
     let dest_path = output
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("{sanitized_name}.mrpack")));
+    let dest_path = crate::server_pack::utils::export_destination(&dir, &dest_path, &lock)?;
 
     crate::util::info(format!(
         "exporting modpack for '{}' (mc={}, loader={})...",
@@ -70,11 +72,7 @@ pub async fn run(output: Option<&str>, include_saves: bool) -> Result<()> {
     // The resolved id from the lock is what this instance actually runs; `mcv.toml` may hold an
     // alias like "latest-release" that no launcher understands, and inventing a loader version
     // when none is pinned would describe a pack nobody is running.
-    let mc_id = if lock.minecraft.id.is_empty() {
-        inst.instance.minecraft.clone()
-    } else {
-        lock.minecraft.id.clone()
-    };
+    let mc_id = lock.minecraft.id.clone();
     let mut dependencies = BTreeMap::new();
     dependencies.insert("minecraft".to_string(), mc_id.clone());
     if inst.instance.loader != "none" {
@@ -143,7 +141,13 @@ pub async fn run(output: Option<&str>, include_saves: bool) -> Result<()> {
     Ok(())
 }
 
-type LocalOverrides = Vec<(PathBuf, String)>;
+struct LocalOverride {
+    source: PathBuf,
+    archive_path: String,
+    sha1: String,
+}
+
+type LocalOverrides = Vec<LocalOverride>;
 
 fn lock_path(m: &LockedMod) -> Result<(PathBuf, String)> {
     let relative = m.relative_path()?;
@@ -308,7 +312,27 @@ fn collect_pack_files(
                 (_, "unsupported") => "client-overrides",
                 _ => "overrides",
             };
-            local_overrides.push((local_file, format!("{prefix}/{zip_path}")));
+            local_overrides.push(LocalOverride {
+                source: local_file,
+                archive_path: format!("{prefix}/{zip_path}"),
+                sha1: m.sha1.clone(),
+            });
+        }
+    }
+    for (path, side) in crate::mc::modpack::export_overrides(dir)? {
+        use crate::server_pack::models::SideType;
+        let name = path.to_str().context("Non-UTF-8 override")?;
+        if tracked.insert(name.to_lowercase()) {
+            let prefix = match side {
+                SideType::Client => "client-overrides",
+                SideType::Server => "server-overrides",
+                SideType::Both => "overrides",
+            };
+            local_overrides.push(LocalOverride {
+                source: readable_file(dir, &path)?,
+                archive_path: format!("{prefix}/{name}"),
+                sha1: String::new(),
+            });
         }
     }
     Ok((index_files, local_overrides, tracked))
@@ -318,7 +342,7 @@ fn write_pack(
     dir: &Path,
     dest_path: &Path,
     index: &MrpackIndex,
-    local_overrides: &[(PathBuf, String)],
+    local_overrides: &[LocalOverride],
     tracked: &HashSet<String>,
     include_saves: bool,
 ) -> Result<usize> {
@@ -333,9 +357,20 @@ fn write_pack(
     zip.start_file("modrinth.index.json", options)?;
     zip.write_all(&serde_json::to_vec_pretty(index)?)?;
     let mut override_count = 0;
-    for (src, archive_path) in local_overrides {
-        zip.start_file(archive_path, options)?;
-        std::io::copy(&mut File::open(src)?, &mut zip)?;
+    for item in local_overrides {
+        zip.start_file(&item.archive_path, options)?;
+        if item.sha1.is_empty() {
+            std::io::copy(&mut File::open(&item.source)?, &mut zip)?;
+        } else {
+            let contents = std::fs::read(&item.source)?;
+            if !util::sha1_hex(&contents).eq_ignore_ascii_case(&item.sha1) {
+                bail!(
+                    "Local file does not match its locked SHA-1: {}",
+                    item.archive_path
+                );
+            }
+            zip.write_all(&contents)?;
+        }
         override_count += 1;
     }
 

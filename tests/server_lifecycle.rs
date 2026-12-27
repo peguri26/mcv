@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use sha1::{Digest, Sha1};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -254,5 +255,88 @@ fn mod_sync_cannot_replace_or_remove_server_launch_artifacts() {
                 assert_eq!(fs::read_to_string(&launch).unwrap(), record);
             }
         }
+    }
+}
+
+#[test]
+fn export_protects_inputs_and_requires_matching_local_server_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let archive = root.join("example.tar.gz");
+    fs::write(&archive, "previous").unwrap();
+    fs::write(root.join("mcv.toml"), INSTANCE).unwrap();
+    let hash = hex::encode(Sha1::digest(b"good"));
+    let local = format!(
+        r#"{LOCK}[[mods]]
+slug = "local"
+project_id = ""
+version_id = ""
+name = "local"
+filename = "local.jar"
+path = "mods"
+size = 4
+sha1 = "{hash}"
+url = ""
+"#
+    );
+    fs::write(root.join("mcv.lock"), &local).unwrap();
+    let args = ["export", "-o", "example.tar.gz"];
+    fails(root, &args, "Missing local server file");
+    fs::create_dir(root.join("mods")).unwrap();
+    fs::write(root.join("mods/local.jar"), "oops").unwrap();
+    fails(root, &args, "SHA-1");
+    assert_eq!(fs::read_to_string(&archive).unwrap(), "previous");
+    fs::write(root.join("mods/local.jar"), "good").unwrap();
+    fs::create_dir(root.join("survival")).unwrap();
+    fs::write(root.join("survival/level.dat"), "user").unwrap();
+    std::os::unix::fs::symlink(root.join("mods"), root.join("alias")).unwrap();
+    for path in [
+        "mcv.toml",
+        "./mcv.lock",
+        "nested/../mcv.lock",
+        "mods/local.jar",
+        "alias/local.jar",
+        "config/sub/archive",
+        "overrides/config/a",
+        "saves/world/a",
+        "world/level.dat",
+        "survival/region/r.0.0.mca",
+    ] {
+        fails(root, &["export", "-o", path], "overlaps");
+    }
+    assert_eq!(fs::read_to_string(root.join("mcv.lock")).unwrap(), local);
+    assert_eq!(
+        fs::read_to_string(root.join("mods/local.jar")).unwrap(),
+        "good"
+    );
+    assert!(!root.join("config").exists());
+
+    fs::create_dir(root.join("config")).unwrap();
+    fs::write(root.join("config/online.jar"), "registry artifact").unwrap();
+    let remote = local
+        .strip_prefix(LOCK)
+        .unwrap()
+        .replace("local.jar", "online.jar")
+        .replace("\"mods\"", "\"config\"")
+        .replace("url = \"\"", "url = \"https://example.invalid/online.jar\"");
+    fs::write(root.join("mcv.lock"), format!("{local}{remote}")).unwrap();
+    let result = invoke(root, &args);
+    assert!(result.status.success(), "{result:?}");
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(
+        fs::File::open(&archive).unwrap(),
+    ));
+    let names: Vec<_> = tar
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().into_owned())
+        .collect();
+    assert!(names.iter().any(|p| p == Path::new("mods/local.jar")));
+    assert!(!names.iter().any(|p| p == Path::new("config/online.jar")));
+
+    fs::remove_file(root.join("mods/local.jar")).unwrap();
+    for filter in ["server_env = 'unsupported'", "side = 'client'"] {
+        fs::write(root.join("mcv.lock"), format!("{local}{filter}\n")).unwrap();
+        let result = invoke(root, &args);
+        assert!(result.status.success(), "{result:?}");
     }
 }

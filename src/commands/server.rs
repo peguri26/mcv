@@ -359,7 +359,6 @@ pub async fn export_bundle(output: Option<&str>) -> Result<PathBuf> {
     crate::server_pack::utils::checked_destination(&dir, Path::new("mcv.toml"))?;
 
     let inst = Instance::load(&dir)?;
-    let _ = Lock::load(&dir)?;
 
     let sanitized_name = inst
         .instance
@@ -374,7 +373,7 @@ pub async fn export_bundle(output: Option<&str>) -> Result<PathBuf> {
         inst.instance.name
     ));
 
-    pack_tar_gz(&dir, &dest_path)?;
+    let dest_path = pack_tar_gz(&dir, &dest_path)?;
 
     let size = std::fs::metadata(&dest_path)?.len();
     crate::util::info(format!(
@@ -701,6 +700,10 @@ fn collect_archive_files(
     } else if metadata.is_dir() {
         for entry in std::fs::read_dir(&path)? {
             let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".bak") {
+                continue;
+            }
             collect_archive_files(root, &relative.join(entry.file_name()), files)?;
         }
     } else {
@@ -712,10 +715,13 @@ fn collect_archive_files(
     Ok(())
 }
 
-fn pack_tar_gz(src_dir: &Path, out_file: &Path) -> Result<()> {
+fn pack_tar_gz(src_dir: &Path, out_file: &Path) -> Result<PathBuf> {
     use crate::server_pack::utils::{check_output_root, checked_destination};
     check_output_root(src_dir)?;
     let lock = Lock::load(src_dir)?;
+    check_declaration(&Instance::load(src_dir)?, &lock)?;
+    validate_server_lock(&lock)?;
+    let out_file = crate::server_pack::utils::export_destination(src_dir, out_file, &lock)?;
     let mut files = std::collections::BTreeSet::new();
     for name in ["mcv.toml", "config", "server.properties"] {
         collect_archive_files(src_dir, Path::new(name), &mut files)?;
@@ -723,14 +729,34 @@ fn pack_tar_gz(src_dir: &Path, out_file: &Path) -> Result<()> {
 
     // Do not package a registry's files as local copies. CurseForge can be authorized anew
     // at the destination from the locked numeric IDs, without distributing protected jars.
+    let mut local = std::collections::BTreeMap::new();
+    let mut indexed = std::collections::HashSet::new();
     for m in &lock.mods {
-        if !m.can_download() && !m.is_curseforge() {
-            let relative = m.relative_path()?;
-            if m.destination(src_dir)?.is_file() {
-                files.insert(relative);
-            }
+        let relative = m.relative_path()?;
+        // A manifest may also put registry downloads inside config/.
+        indexed.insert(relative.to_string_lossy().to_lowercase());
+        if m.server_unsupported() || m.can_download() {
+            continue;
+        }
+        if m.is_curseforge() {
+            bail!(
+                "Missing authorized registry identity or checksum for {}",
+                relative.display()
+            );
+        }
+        if !m.destination(src_dir)?.is_file() {
+            bail!("Missing local server file: {}", relative.display());
+        }
+        local.insert(relative, &m.sha1);
+    }
+    for (relative, side) in crate::mc::modpack::export_overrides(src_dir)? {
+        if side == crate::server_pack::models::SideType::Client {
+            indexed.insert(relative.to_string_lossy().to_lowercase());
+        } else if relative != Path::new("options.txt") {
+            files.insert(relative);
         }
     }
+    files.retain(|relative| !indexed.contains(&relative.to_string_lossy().to_lowercase()));
 
     // Preflight all input paths before touching the output. The compressed archive is staged
     // beside the destination, so an error can never replace a previously successful export.
@@ -756,12 +782,30 @@ fn pack_tar_gz(src_dir: &Path, out_file: &Path) -> Result<()> {
             let mut file = File::open(&path)?;
             tar.append_file(&relative, &mut file)?;
         }
+        // Verify the exact bytes passed to the archive, including after a concurrent edit.
+        for (relative, expected) in local {
+            let path = checked_destination(src_dir, &relative)?;
+            let contents = std::fs::read(&path)?;
+            if !expected.is_empty()
+                && !crate::util::sha1_hex(&contents).eq_ignore_ascii_case(expected)
+            {
+                bail!(
+                    "Local server file does not match its locked SHA-1: {}",
+                    relative.display()
+                );
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&std::fs::metadata(path)?);
+            header.set_size(contents.len() as u64);
+            header.set_cksum();
+            tar.append_data(&mut header, relative, contents.as_slice())?;
+        }
         let enc = tar.into_inner()?;
         enc.finish()?;
     }
     temp.as_file().sync_all()?;
-    temp.persist(out_file).map_err(|e| e.error)?;
-    Ok(())
+    temp.persist(&out_file).map_err(|e| e.error)?;
+    Ok(out_file)
 }
 
 fn resolve_server_java(dir: &Path) -> Result<PathBuf> {
@@ -808,6 +852,11 @@ mod archive_tests {
         std::fs::create_dir_all(root.join("config")).unwrap();
         std::fs::write(&outside, b"private sentinel").unwrap();
         std::fs::write(&output, b"previous export").unwrap();
+        std::fs::write(
+            root.join("mcv.toml"),
+            "[instance]\nname='test'\nminecraft='1.21.1'\nloader='none'\n",
+        )
+        .unwrap();
         Lock::new("1.21.1", "").save(&root).unwrap();
         symlink(&outside, root.join("config/sneaky.txt")).unwrap();
         assert!(pack_tar_gz(&root, &output).is_err());

@@ -3,7 +3,7 @@ use crate::core::config::Config;
 use crate::core::instance::{Instance, ModpackSection};
 use crate::core::lock::{Lock, LockedMod};
 use crate::net::download::Downloader;
-use crate::server_pack::models::PackEntry;
+use crate::server_pack::models::{PackEntry, SideType};
 use crate::server_pack::ops::{downloader, generator};
 use crate::server_pack::sources::CurseForgeSource;
 use crate::server_pack::utils::{
@@ -29,6 +29,9 @@ pub(super) struct PackState {
     name: String,
     version: String,
     files: BTreeMap<String, String>,
+    /// Editable pack files are not locked artifacts. Retain their source layer for export.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    overrides: BTreeMap<String, SideType>,
 }
 
 fn sha1(path: &Path) -> Result<String> {
@@ -61,9 +64,19 @@ impl PackState {
         excluded: &BTreeSet<PathBuf>,
     ) -> Result<Self> {
         let mut files = BTreeMap::new();
+        let mut overrides = BTreeMap::new();
         for path in pack_paths(plan)? {
             if !excluded.contains(&path) {
                 files.insert(portable(&path)?, sha1(&checked_destination(dir, &path)?)?);
+                if plan.overrides.contains(&path) && !removable_artifact(&path) {
+                    overrides.insert(
+                        portable(&path)?,
+                        plan.override_sides
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or(SideType::Both),
+                    );
+                }
             }
         }
         Ok(Self {
@@ -72,6 +85,7 @@ impl PackState {
             name: plan.name.clone(),
             version: plan.version.clone(),
             files,
+            overrides,
         })
     }
     fn into_owned(
@@ -107,6 +121,72 @@ fn read_control(dir: &Path, filename: &str) -> Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+pub(crate) fn owns_pack_path(root: &Path, relative: &Path) -> Result<bool> {
+    let Some(bytes) = read_control(root, STATE_FILE)? else {
+        return Ok(false);
+    };
+    let state: PackState = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    let wanted = relative.to_string_lossy().to_lowercase();
+    Ok(state
+        .files
+        .keys()
+        .any(|path| paths_overlap(&path.to_lowercase(), &wanted)))
+}
+
+/// Only include extra files that still belong to this pack. Config and options
+/// are meant to be edited. Never infer ownership of arbitrary new files nearby.
+pub(crate) fn export_overrides(root: &Path) -> Result<BTreeMap<PathBuf, SideType>> {
+    let Some(bytes) = read_control(root, STATE_FILE)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut state: PackState = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    let inst = Instance::load(root)?;
+    let layers = std::mem::take(&mut state.overrides);
+    let owned = state.into_owned(
+        inst.modpack.as_ref().context("Missing pack identity")?,
+        root,
+    )?;
+    let mut out = BTreeMap::new();
+    for (name, side) in layers {
+        let path = validate_relative_path(&name)?;
+        let expected = owned.get(&path).context("Unowned override in pack state")?;
+        let lower = name.to_lowercase();
+        let first = lower.split('/').next().unwrap_or_default();
+        if lower
+            .split('/')
+            .any(|s| s.starts_with('.') || s.ends_with(".tmp") || s.ends_with(".bak"))
+            || crate::server_pack::launch::validate_mod_path(&path).is_err()
+            || matches!(
+                first,
+                "saves"
+                    | "world"
+                    | "world_nether"
+                    | "world_the_end"
+                    | "logs"
+                    | "crash-reports"
+                    | "installer.log"
+            )
+            || path
+                .ancestors()
+                .skip(1)
+                .any(|p| !p.as_os_str().is_empty() && root.join(p).join("level.dat").exists())
+        {
+            continue;
+        }
+        let file = checked_destination(root, &path)?;
+        if !file.try_exists()? {
+            continue;
+        }
+        if !matches!(first, "config" | "options.txt" | "server.properties")
+            && sha1(&file)? != *expected
+        {
+            continue;
+        }
+        out.insert(path, side);
+    }
+    Ok(out)
 }
 
 fn declared_identity(archive: &Path) -> Result<ModpackSection> {
@@ -1123,6 +1203,7 @@ mod tests {
                 source: "modrinth".into(),
                 name: "Pack A".into(),
                 version: "1".into(),
+                overrides: BTreeMap::new(),
                 files: BTreeMap::from([
                     (
                         "mods/old.jar".into(),
