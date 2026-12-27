@@ -313,11 +313,11 @@ pub enum ServerCommand {
         /// Maximum JVM heap memory (e.g. 4G, 8G)
         #[arg(long, value_parser = crate::server_pack::verify_memory_format)]
         memory: Option<String>,
-        /// Run in headless mode without GUI window
-        #[arg(long, default_value_t = true)]
+        /// Run headless by default. Use --nogui=false to enable the GUI.
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = true)]
         nogui: bool,
-        /// Additional JVM arguments
-        #[arg(long)]
+        /// Additional JVM argument (repeat for more arguments)
+        #[arg(long, allow_hyphen_values = true)]
         jvm_args: Vec<String>,
         /// Console log level for the server: off, error, warn, info, debug, trace
         /// (defaults to the 'log-level' config value)

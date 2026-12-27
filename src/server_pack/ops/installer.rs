@@ -27,7 +27,7 @@ pub async fn install_loader(
     if context.loader_type == LoaderType::Vanilla {
         return install_vanilla(context, output_dir, proxy).await;
     }
-    validate_version(&context.loader_version)?;
+    validate_loader_version(&context.loader_version)?;
     let client = artifact_client(proxy)?;
 
     match context.loader_type {
@@ -238,6 +238,30 @@ fn select_quilt_installer(releases: Vec<QuiltInstallerRelease>) -> Result<QuiltI
     Ok(release)
 }
 
+/// Installers run in a disposable directory. Their output may include signed
+/// URLs, so report the actual process failure without persisting a raw log.
+async fn run_installer(java: &str, name: &str, stage: &Path, args: &[&str]) -> Result<()> {
+    use std::process::Stdio;
+    let status = tokio::process::Command::new(java)
+        .env_remove("CURSEFORGE_API_KEY")
+        .args(args)
+        .current_dir(stage)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .with_context(|| {
+            format!("Failed to start {name} installer with Java. Check --java-path")
+        })?;
+    if !status.success() {
+        bail!(
+            "{name} installer failed ({status}). Check the Java version and network access before retrying."
+        );
+    }
+    Ok(())
+}
+
 async fn install_quilt(
     client: &Client,
     context: &ServerContext,
@@ -272,11 +296,11 @@ async fn install_quilt(
     )
     .await?;
 
-    let log_path = safe_destination(output_dir, Path::new("installer.log"))?;
-    let log = std::fs::File::create(&log_path)?;
-    let status = tokio::process::Command::new(java_path)
-        .env_remove("CURSEFORGE_API_KEY")
-        .args([
+    run_installer(
+        java_path,
+        "Quilt",
+        staging.path(),
+        &[
             "-jar",
             "quilt-installer.jar",
             "install",
@@ -285,27 +309,11 @@ async fn install_quilt(
             &context.loader_version,
             "--download-server",
             "--install-dir=.",
-        ])
-        .current_dir(staging.path())
-        .stdout(std::process::Stdio::from(log.try_clone()?))
-        .stderr(std::process::Stdio::from(log))
-        .status()
-        .await
-        .with_context(|| format!("Failed to run Quilt installer; log: {}", log_path.display()))?;
-    if !status.success() {
-        bail!(
-            "Quilt installer exited with {}; log: {}",
-            status,
-            log_path.display()
-        );
-    }
-
-    verify_quilt_outputs(staging.path(), &context.loader_version).with_context(|| {
-        format!(
-            "Quilt installer did not produce a complete installation; log: {}",
-            log_path.display()
-        )
-    })?;
+        ],
+    )
+    .await?;
+    verify_quilt_outputs(staging.path(), &context.loader_version)
+        .context("Quilt installer did not produce a complete installation")?;
     move_installed_files(staging.path(), staging.path(), output_dir)?;
     Ok("quilt-server-launch.jar".into())
 }
@@ -370,6 +378,15 @@ fn move_installed_files(root: &Path, dir: &Path, output_dir: &Path) -> Result<()
             move_installed_files(root, &source, output_dir)?;
         } else if ty.is_file() {
             let relative = source.strip_prefix(root)?;
+            if matches!(
+                relative.to_str(),
+                Some("installer.jar" | "quilt-installer.jar")
+            ) || relative
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+            {
+                continue;
+            }
             let target = safe_destination(output_dir, relative)?;
             if relative == Path::new("user_jvm_args.txt") && target.is_file() {
                 continue;
@@ -382,7 +399,7 @@ fn move_installed_files(root: &Path, dir: &Path, output_dir: &Path) -> Result<()
     Ok(())
 }
 
-fn validate_version(version: &str) -> Result<()> {
+pub(crate) fn validate_version(version: &str) -> Result<()> {
     if !version
         .as_bytes()
         .first()
@@ -396,12 +413,24 @@ fn validate_version(version: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_loader_version(version: &str) -> Result<()> {
+    validate_version(version)?;
+    if version.eq_ignore_ascii_case("latest") || crate::mc::version::is_selector(version) {
+        bail!("Specify an exact loader version with --loader-version");
+    }
+    Ok(())
+}
+
 fn forge_artifact_version(context: &ServerContext) -> String {
     if context.loader_type == LoaderType::NeoForge {
         context.loader_version.clone()
     } else {
         format!("{}-{}", context.minecraft_version, context.loader_version)
     }
+}
+
+pub(crate) fn legacy_forge_jar(context: &ServerContext) -> String {
+    format!("forge-{}.jar", forge_artifact_version(context))
 }
 
 pub fn forge_args_file(context: &ServerContext, windows: bool) -> String {
@@ -437,7 +466,7 @@ fn verify_forge_outputs(dir: &Path, context: &ServerContext) -> Result<String> {
     }) {
         return Ok("run.sh".into());
     }
-    let legacy = format!("forge-{}.jar", forge_artifact_version(context));
+    let legacy = legacy_forge_jar(context);
     if context.loader_type == LoaderType::Forge
         && !dir.join("run.sh").exists()
         && !dir.join("run.bat").exists()
@@ -653,53 +682,14 @@ async fn install_forge_like(
     )
     .await?;
 
-    #[cfg(target_os = "windows")]
-    let script_name = "install_forge.bat";
-    #[cfg(not(target_os = "windows"))]
-    let script_name = "install_forge.sh";
-
-    #[cfg(windows)]
-    let script_content = format!(
-        "@echo off\nsetlocal DisableDelayedExpansion\nset CURSEFORGE_API_KEY=\ncd /d \"%~dp0\"\n{} -jar {} --installServer\n",
-        crate::server_pack::ops::generator::batch_quote(java_path),
-        installer_name
-    );
-    #[cfg(not(windows))]
-    let script_content = format!(
-        "#!/bin/sh\nunset CURSEFORGE_API_KEY\ncd \"$(dirname \"$0\")\"\n{} -jar {} --installServer\n",
-        crate::server_pack::ops::generator::shell_quote(java_path),
-        installer_name
-    );
-    let script_path = safe_destination(output_dir, Path::new(script_name))?;
-    std::fs::write(&script_path, script_content)?;
-    crate::server_pack::ops::utils::make_executable(&script_path)?;
-
-    let log_path = safe_destination(output_dir, Path::new("installer.log"))?;
-    let log = std::fs::File::create(&log_path)?;
-    let status = tokio::process::Command::new(java_path)
-        .env_remove("CURSEFORGE_API_KEY")
-        .args(["-jar", installer_name, "--installServer"])
-        .current_dir(staging.path())
-        .stdout(std::process::Stdio::from(log.try_clone()?))
-        .stderr(std::process::Stdio::from(log))
-        .status()
-        .await;
-    let verified = match status {
-        Ok(status) if status.success() => verify_forge_outputs(staging.path(), context),
-        Ok(status) => Err(anyhow::anyhow!("Installer exited with {}", status)),
-        Err(error) => Err(error.into()),
-    };
-    let startup = match verified {
-        Ok(startup) => startup,
-        Err(error) => {
-            let fallback = safe_destination(output_dir, Path::new(installer_name))?;
-            std::fs::rename(&installer_path, fallback)?;
-            print_warn("Automatic installation failed.");
-            return Err(error).with_context(|| {
-                format!("See {} or run {} manually", log_path.display(), script_name)
-            });
-        }
-    };
+    run_installer(
+        java_path,
+        "Forge/NeoForge",
+        staging.path(),
+        &["-jar", installer_name, "--installServer"],
+    )
+    .await?;
+    let startup = verify_forge_outputs(staging.path(), context)?;
     move_installed_files(staging.path(), staging.path(), output_dir)?;
     print_success("Forge/NeoForge installation successful!");
     Ok(startup)
@@ -807,12 +797,18 @@ mod tests {
         for (file, contents) in [
             ("user_jvm_args.txt", "installer defaults"),
             ("run.sh", "official launcher"),
+            ("installer.jar", "installer"),
+            ("installer.jar.log", "sensitive installer output"),
+            ("quilt-installer.jar", "installer"),
         ] {
             std::fs::write(stage.path().join(file), contents).unwrap();
         }
         std::fs::write(output.path().join("user_jvm_args.txt"), "-Xmx2G").unwrap();
         std::fs::write(output.path().join("run.sh"), "pack launcher").unwrap();
         super::move_installed_files(stage.path(), stage.path(), output.path()).unwrap();
+        for file in ["installer.jar", "installer.jar.log", "quilt-installer.jar"] {
+            assert!(!output.path().join(file).exists());
+        }
         assert_eq!(
             std::fs::read_to_string(output.path().join("user_jvm_args.txt")).unwrap(),
             "-Xmx2G"
@@ -821,6 +817,32 @@ mod tests {
             std::fs::read_to_string(output.path().join("run.sh")).unwrap(),
             "official launcher"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installer_failure_reports_exit_status_without_private_logs_or_dead_paths() {
+        let stage = tempfile::tempdir().unwrap();
+        let error = super::run_installer(
+            "/bin/sh",
+            "Quilt",
+            stage.path(),
+            &["-c", "echo private-output >&2; exit 23"],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Quilt") && error.contains("23"), "{error}");
+        for token in ["private-output", "installer.log", "install_forge"] {
+            assert!(!error.contains(token));
+        }
+        assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0);
+        let error =
+            super::run_installer("/missing/fixture/java", "Forge/NeoForge", stage.path(), &[])
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("--java-path"), "{error}");
     }
 
     #[test]

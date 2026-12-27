@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use crate::core::config::Config;
 use crate::core::instance::Instance;
 use crate::core::lock::Lock;
+use crate::mc::plan::check_declaration;
 use crate::net::download::Downloader;
 
 pub async fn init(
@@ -28,7 +29,7 @@ pub async fn init(
     let _guard = OutputLock::acquire(&dir)?;
     let instance_path =
         crate::server_pack::utils::checked_destination(&dir, Path::new("mcv.toml"))?;
-    let mut inst = if instance_path.exists() {
+    let inst = if instance_path.exists() {
         Some(Instance::load(&dir)?)
     } else {
         None
@@ -39,28 +40,39 @@ pub async fn init(
     let target_mc = mc
         .or_else(|| inst.as_ref().map(|i| i.instance.minecraft.clone()))
         .unwrap_or_else(|| "latest-release".to_owned());
-    let loader_type = match target_loader.as_str() {
-        "none" => LoaderType::Vanilla,
-        "fabric" => LoaderType::Fabric,
-        "forge" => LoaderType::Forge,
-        "quilt" => LoaderType::Quilt,
-        "neoforge" => LoaderType::NeoForge,
-        _ => bail!("Unknown server loader {target_loader}"),
-    };
+    let loader_type = crate::server_pack::launch::loader_type(&target_loader)?;
+    if loader_type == LoaderType::Vanilla && loader_version.is_some() {
+        bail!("Vanilla servers do not use a loader version");
+    }
+    let loader_version = loader_version.or_else(|| {
+        inst.as_ref()
+            .filter(|i| i.instance.loader == target_loader && i.instance.minecraft == target_mc)
+            .and_then(|i| i.instance.loader_version.clone())
+    });
+    if matches!(loader_type, LoaderType::Forge | LoaderType::Quilt)
+        && loader_version
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+    {
+        bail!("Specify the exact {target_loader} version with --loader-version");
+    }
+    if let Some(version) = &loader_version {
+        installer::validate_loader_version(version)?;
+    }
+    let mut lock = Lock::load_or_new(&dir)?;
+    validate_server_lock(&lock)?;
+    let eula = safe_destination(&dir, Path::new("eula.txt"))?;
+    // Only explicit acceptance or an existing local choice can carry over into init.
+    let agree_eula =
+        agree_eula || (eula.exists() && eula_accepted(&std::fs::read_to_string(eula)?));
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
-    let version = crate::mc::version::ensure_manifest(&dl, &target_mc, None).await?;
+    let selected = crate::mc::version::locked_selection(&target_mc, &lock).unwrap_or(&target_mc);
+    let version = crate::mc::version::ensure_manifest(&dl, selected, None).await?;
     let concrete_mc = version.id.clone();
     let loader_version = if loader_type == LoaderType::Vanilla {
-        if loader_version.is_some() {
-            bail!("Vanilla servers do not use a loader version");
-        }
         String::new()
-    } else if let Some(v) = loader_version.or_else(|| {
-        inst.as_ref()
-            .filter(|i| i.instance.loader == target_loader)
-            .and_then(|i| i.instance.loader_version.clone())
-    }) {
+    } else if let Some(v) = loader_version {
         v
     } else {
         crate::mc::version::latest_loader_version(&dl, &concrete_mc, &target_loader)
@@ -75,20 +87,55 @@ pub async fn init(
         loader_version,
         override_dirs: vec![],
     };
-    let mut lock = Lock::load_or_new(&dir)?;
-    if !lock.mods.is_empty() && !lock.minecraft.id.is_empty() && lock.minecraft.id != concrete_mc {
+    if !lock.mods.is_empty() && lock.minecraft.id != concrete_mc {
         bail!(
             "The instance is locked to Minecraft {}; initialize a separate server or update its lock before changing Minecraft",
             lock.minecraft.id
         );
     }
     if !lock.mods.is_empty()
-        && inst
+        && (inst
             .as_ref()
             .is_some_and(|i| i.instance.loader != target_loader)
+            || lock
+                .solve
+                .as_ref()
+                .is_some_and(|s| !s.loader.is_empty() && s.loader != target_loader))
     {
         bail!("The instance has locked mods for a different loader; initialize a separate server");
     }
+    if lock.mods.is_empty()
+        && let Some(solve) = &mut lock.solve
+    {
+        solve.loader.clone_from(&target_loader);
+        if lock.minecraft.id != concrete_mc {
+            solve.minecraft_spec = None;
+        }
+    }
+    // The lock records the client artifact hash even in a server instance.
+    lock.update_minecraft(
+        &concrete_mc,
+        version
+            .downloads
+            .client
+            .as_ref()
+            .map_or("", |client| client.sha1.as_str()),
+    );
+    let mut inst = inst.unwrap_or_else(|| {
+        Instance::new(
+            dir.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            concrete_mc.clone(),
+            target_loader.clone(),
+        )
+    });
+    inst.instance.minecraft = concrete_mc.clone();
+    inst.instance.loader.clone_from(&target_loader);
+    inst.instance.loader_version =
+        (!context.loader_version.is_empty()).then_some(context.loader_version.clone());
+    check_declaration(&inst, &lock)?;
     let java = match java_path {
         Some(java) => java,
         None => match version.java_version.as_ref() {
@@ -104,6 +151,10 @@ pub async fn init(
             && launch.loader == target_loader
             && launch.loader_version == context.loader_version
     });
+    let keep_client = prior_launch
+        .as_ref()
+        .is_some_and(|launch| launch.keep_client);
+    let plan = server_sync_plan(&dir, &lock, keep_client)?;
     // Reuse only an installation whose recorded loader and version agree.
     let artifact = if let Some(launch) = prior_launch.as_ref() {
         match &launch.target {
@@ -131,38 +182,7 @@ pub async fn init(
             ),
         )?;
     }
-    let keep_client = prior_launch
-        .as_ref()
-        .is_some_and(|launch| launch.keep_client);
-    lock.minecraft.id = concrete_mc.clone();
-    if let Some(client) = version.downloads.client.as_ref() {
-        // Preserve the lockfile's client artifact hash convention even in a server instance.
-        lock.minecraft.sha1 = client.sha1.clone();
-    }
-    safe_destination(&dir, Path::new("mcv.lock"))?;
-    lock.save(&dir)?;
-    sync_server_mods(&dir, &dl, keep_client).await?;
-    let mut inst = inst.take().unwrap_or_else(|| {
-        Instance::new(
-            dir.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            concrete_mc.clone(),
-            target_loader.clone(),
-        )
-    });
-    inst.instance.minecraft = concrete_mc.clone();
-    inst.instance.loader = target_loader;
-    inst.instance.loader_version =
-        (!context.loader_version.is_empty()).then_some(context.loader_version.clone());
-    safe_destination(&dir, Path::new("mcv.toml"))?;
-    inst.save(&dir)?;
-    // Only the caller or an already accepted local EULA can preserve acceptance on init.
-    let eula = safe_destination(&dir, Path::new("eula.txt"))?;
-    let agree_eula = agree_eula
-        || std::fs::read_to_string(eula)
-            .is_ok_and(|text| text.lines().any(|line| line.trim() == "eula=true"));
+    crate::mc::modsync::ModSync::apply_changes(&dl, &dir, &plan, Some(&inst), None).await?;
     let (_, launch) = generator::generate_server_files(
         &context,
         &dir,
@@ -180,6 +200,24 @@ pub async fn init(
     Ok(())
 }
 
+fn eula_accepted(text: &str) -> bool {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("eula="))
+        .next_back()
+        == Some("true")
+}
+
+fn validate_server_lock(lock: &Lock) -> Result<()> {
+    use crate::server_pack::launch::validate_mod_path;
+    for entry in &lock.mods {
+        validate_mod_path(&entry.relative_path()?)?;
+    }
+    for relative in &lock.superseded {
+        validate_mod_path(Path::new(relative))?;
+    }
+    Ok(())
+}
+
 pub async fn run_server(
     memory: Option<String>,
     nogui: bool,
@@ -187,6 +225,7 @@ pub async fn run_server(
     log_level: Option<String>,
 ) -> Result<()> {
     let dir = std::env::current_dir()?;
+    let guard = crate::server_pack::utils::OutputLock::acquire(&dir)?;
 
     // 1. Check eula.txt
     let eula_file = crate::server_pack::utils::checked_destination(&dir, Path::new("eula.txt"))?;
@@ -194,7 +233,7 @@ pub async fn run_server(
         bail!("eula.txt not found. Run 'mcvx init --agree-eula' first.");
     }
     let eula_content = std::fs::read_to_string(&eula_file)?;
-    if !eula_content.lines().any(|line| line.trim() == "eula=true") {
+    if !eula_accepted(&eula_content) {
         bail!(
             "you must accept the Minecraft EULA in eula.txt (set eula=true) before launching the server."
         );
@@ -203,10 +242,26 @@ pub async fn run_server(
     // The installed launch description is authoritative: never guess from a leftover
     // vanilla server.jar after a Forge, NeoForge or Quilt conversion.
     let launch = crate::server_pack::launch::ServerLaunch::load(&dir)?;
+    crate::server_pack::utils::checked_destination(&dir, Path::new("mcv.toml"))?;
+    let inst = Instance::load(&dir)?;
+    let lock = Lock::load(&dir)?;
+    validate_server_lock(&lock)?;
+    check_declaration(&inst, &lock)?;
+    let declared = &inst.instance;
+    if launch.minecraft != declared.minecraft
+        || launch.minecraft != lock.minecraft.id
+        || launch.loader != declared.loader
+        || launch.loader_version != declared.loader_version.as_deref().unwrap_or_default()
+    {
+        bail!(
+            "Server launch target does not match mcv.toml and mcv.lock; reconcile the files and run 'mcvx init'"
+        );
+    }
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
     let log_level = crate::logfilter::resolve(log_level.as_deref(), &cfg.log_level)?;
-    sync_server_mods(&dir, &dl, launch.keep_client).await?;
+    let plan = server_sync_plan(&dir, &lock, launch.keep_client)?;
+    crate::mc::modsync::ModSync::apply(&dl, &dir, &plan).await?;
     let java_bin = PathBuf::from(&launch.java);
     let target_jar = dir.join(launch.target_file(cfg!(windows)));
     crate::util::info(format!(
@@ -226,6 +281,7 @@ pub async fn run_server(
     let mut child = cmd
         .spawn()
         .with_context(|| jvm_launch_hint(&java_bin, &target_jar))?;
+    drop(guard);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -279,25 +335,22 @@ fn jvm_launch_hint(java: &Path, jar: &Path) -> String {
 }
 
 /// Filter out client-only mods and download/sync only server-compatible mods
-pub async fn sync_server_mods(dir: &Path, dl: &Downloader, keep_client: bool) -> Result<usize> {
-    if !crate::core::lock::lock_file(dir).exists() {
-        return Ok(0);
-    }
-    let lock = Lock::load(dir)?;
-
+fn server_sync_plan(
+    dir: &Path,
+    lock: &Lock,
+    keep_client: bool,
+) -> Result<crate::mc::modsync::SyncPlan> {
     let plan = crate::mc::modsync::ModSync::plan_sync(
         dir,
-        &lock,
+        lock,
         if keep_client {
             crate::mc::modsync::SideFilter::All
         } else {
             crate::mc::modsync::SideFilter::ServerOnly
         },
     )?;
-    let report = crate::mc::modsync::ModSync::apply(dl, dir, &plan).await?;
-    Ok(report
-        .target_mod_count
-        .saturating_sub(report.filtered_client_mods))
+    plan.ensure_repairable()?;
+    Ok(plan)
 }
 
 /// Export lightweight server bundle archive (toml + lock + config + local mods) without online jars

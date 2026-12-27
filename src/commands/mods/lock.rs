@@ -263,7 +263,7 @@ pub fn upgrade_from(opts: &Options<'_>) -> Upgrade {
 
 /// The lock is universal; this only decides which side-specific findings get reported.
 pub fn instance_side(dir: &Path) -> SideFilter {
-    if dir.join("server.jar").exists() {
+    if dir.join(crate::server_pack::launch::FILE).exists() || dir.join("server.jar").exists() {
         SideFilter::ServerOnly
     } else {
         SideFilter::All

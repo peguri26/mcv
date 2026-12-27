@@ -266,8 +266,12 @@ impl Lock {
             checked_destination(dir, &relative)?;
             paths.push(portable_key(&relative)?);
         }
+        let server = dir.join(crate::server_pack::launch::FILE).try_exists()?;
         let mut unique = std::collections::HashSet::new();
         for path in &paths {
+            if server {
+                crate::server_pack::launch::validate_mod_path(Path::new(path))?;
+            }
             if !unique.insert(path.as_str()) {
                 bail!("Lock contains conflicting destination paths");
             }

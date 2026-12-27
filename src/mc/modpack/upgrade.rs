@@ -470,7 +470,10 @@ fn prepare_recovery_manifest(
         .map(|(index, op)| {
             let relative_path = if op.metadata {
                 let path = op.relative.to_str().context("Non-UTF8 control path")?;
-                if !matches!(path, INSTANCE | LOCK | STATE_FILE) {
+                if !matches!(
+                    path,
+                    INSTANCE | LOCK | STATE_FILE | crate::server_pack::launch::FILE
+                ) {
                     bail!("Invalid upgrade control path");
                 }
                 path.to_owned()

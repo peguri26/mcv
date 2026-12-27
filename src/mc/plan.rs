@@ -243,6 +243,15 @@ pub fn lock_state(inst: &Instance, lock: &Lock, request: &SolveRequest) -> LockS
     }
 }
 
+pub(crate) fn check_declaration(inst: &Instance, lock: &Lock) -> anyhow::Result<()> {
+    match lock_state(inst, lock, &SolveRequest::default()) {
+        LockState::Current => Ok(()),
+        LockState::Stale(reason) | LockState::Unverifiable(reason) => {
+            anyhow::bail!("mcv.lock does not match mcv.toml: {reason}")
+        }
+    }
+}
+
 /// Declared requirements the lock cannot be checked against.
 ///
 /// A local jar (or a pack index that omitted it) carries no version number, so a declared range

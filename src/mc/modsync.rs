@@ -188,7 +188,6 @@ pub struct SyncReport {
     pub reused: usize,
     pub deleted: usize,
     pub target_mod_count: usize,
-    pub filtered_client_mods: usize,
 }
 
 fn valid_sha1(hash: &str) -> bool {
@@ -690,7 +689,6 @@ impl ModSync {
             reused,
             deleted,
             target_mod_count: plan.target_lock.mods.len(),
-            filtered_client_mods: plan.filtered_client_mods,
         })
     }
 }

@@ -555,7 +555,6 @@ impl PackPlan {
             let _ = std::fs::remove_file(instance_file(dir));
             return Err(error.into());
         }
-        crate::core::registry::track_instance(dir);
         Ok(())
     }
 }

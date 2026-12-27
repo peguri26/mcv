@@ -9,9 +9,9 @@ pub(crate) mod utils;
 use ops::{downloader, generator, installer};
 
 use crate::cli::ServerCommand;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use ui::{LOOKING_GLASS, SPARKLE, print_header, print_info, print_step, print_success, print_warn};
 
 #[derive(Parser)]
@@ -244,6 +244,8 @@ async fn install(mut args: InstallArgs) -> Result<()> {
         print_info("Installer hash (expected)", expected);
     }
 
+    let _output_lock = utils::OutputLock::acquire(&output)?;
+    ensure_empty_output(&output, None)?;
     let plan = crate::mc::modpack::plan_server(
         &input,
         args.keep_client,
@@ -254,6 +256,11 @@ async fn install(mut args: InstallArgs) -> Result<()> {
     .await?;
     let context = &plan.context;
     let mods = plan.mods.clone();
+    for entry in &mods {
+        if let Some(path) = &entry.relative_path {
+            launch::validate_mod_path(path)?;
+        }
+    }
 
     println!(
         "{} Server: {} | Loader: {:?} {}",
@@ -264,28 +271,33 @@ async fn install(mut args: InstallArgs) -> Result<()> {
     );
     print_info("Mods found", &mods.len().to_string());
 
-    let _output_lock = utils::OutputLock::acquire(&output)?;
-    plan.validate_output(&output)?;
+    // Nothing from the archive, including a supplied eula.txt, may reach the
+    // server until the installer and the caller's configuration have succeeded.
+    let staging = tempfile::Builder::new()
+        .prefix(utils::UPGRADE_TRANSACTION_PREFIX)
+        .tempdir_in(&output)?;
+    let server = staging.path().join("server");
+    let staged = server.as_path();
 
     let receipts = downloader::download_all(
         mods,
-        output.clone(),
+        staged.to_path_buf(),
         parallel,
         args.skip_hash,
         args.proxy.as_deref(),
     )
     .await?;
     if !args.skip_hash {
-        plan.verify_downloads(&output)?;
+        plan.verify_downloads(staged)?;
     }
 
     print_step("Extracting overrides");
-    generator::extract_overrides(&input, &output, &context.override_dirs).await?;
+    generator::extract_overrides(&input, staged, &context.override_dirs).await?;
 
     print_step("Installing Server Loader");
     let server_jar = installer::install_loader(
         context,
-        &output,
+        staged,
         &args.java_path,
         args.skip_installer_verify,
         args.installer_hash.as_deref(),
@@ -298,7 +310,7 @@ async fn install(mut args: InstallArgs) -> Result<()> {
     print_step("Generating Configuration");
     let (script_name, launch) = generator::generate_server_files(
         context,
-        &output,
+        staged,
         &args.memory,
         &server_jar,
         &args.java_path,
@@ -306,8 +318,10 @@ async fn install(mut args: InstallArgs) -> Result<()> {
         args.keep_client,
     )
     .await?;
-    plan.persist_instance(&output, &receipts)?;
-    launch.save(&output)?;
+    plan.persist_instance(staged, &receipts)?;
+    launch.save(staged)?;
+    publish_server(staging, &output)?;
+    crate::core::registry::track_instance(&output);
 
     println!();
     print_success(&format!("{} Server is ready!", SPARKLE));
@@ -319,6 +333,59 @@ async fn install(mut args: InstallArgs) -> Result<()> {
     );
 
     Ok(())
+}
+
+fn ensure_empty_output(output: &Path, stage: Option<&Path>) -> Result<()> {
+    for entry in std::fs::read_dir(output)? {
+        let name = entry?.file_name();
+        if name != ".mcvx.lock" && Some(name.as_os_str()) != stage.and_then(Path::file_name) {
+            bail!(
+                "Server install requires a new or empty directory: {}",
+                output.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Publish through the same staged, no-clobber transaction as client imports.
+/// The launch record is last so a partially installed server is never runnable.
+fn publish_server(staging: tempfile::TempDir, output: &Path) -> Result<()> {
+    use crate::mc::modpack::{Operation, commit_transaction};
+
+    fn collect(root: &Path, dir: &Path, ops: &mut Vec<Operation>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                collect(root, &path, ops)?;
+            } else if kind.is_file() {
+                let relative = path.strip_prefix(root)?.to_owned();
+                let metadata = matches!(
+                    relative.to_str(),
+                    Some("mcv.toml" | "mcv.lock" | ".mcv-pack-state.toml" | launch::FILE)
+                );
+                let hash = crate::util::sha1_file(&path)?;
+                ops.push(Operation {
+                    relative,
+                    metadata,
+                    expected: None,
+                    staged: Some((path, hash)),
+                });
+            } else {
+                bail!("Unexpected server file: {}", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    let server = staging.path().join("server");
+    let mut operations = Vec::new();
+    collect(&server, &server, &mut operations)?;
+    operations.sort_by_key(|op| (op.metadata, op.relative == Path::new(launch::FILE)));
+    ensure_empty_output(output, Some(staging.path()))?;
+    commit_transaction(output, staging, &operations)
 }
 
 #[cfg(test)]
@@ -351,5 +418,33 @@ mod tests {
     fn accepts_positive_parallel_downloads() {
         assert_eq!(verify_parallel_count("1"), Ok(1));
         assert_eq!(verify_parallel_count("12"), Ok(12));
+    }
+
+    #[test]
+    fn publication_refuses_files_added_while_installing_and_keeps_the_output_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let _lock = super::utils::OutputLock::acquire(root.path()).unwrap();
+        let prepare = || {
+            let stage = tempfile::tempdir_in(root.path()).unwrap();
+            std::fs::create_dir_all(stage.path().join("server/config")).unwrap();
+            std::fs::write(stage.path().join("server/config/a"), "installed").unwrap();
+            std::fs::write(stage.path().join("server/.mcvx-launch.toml"), "metadata").unwrap();
+            stage
+        };
+        let late = root.path().join("new.cfg");
+        std::fs::write(&late, "user").unwrap();
+        assert!(super::publish_server(prepare(), root.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&late).unwrap(), "user");
+        assert!(!root.path().join("config").exists());
+        std::fs::remove_file(late).unwrap();
+        super::publish_server(prepare(), root.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("config/a")).unwrap(),
+            "installed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(".mcvx-launch.toml")).unwrap(),
+            "metadata"
+        );
     }
 }
