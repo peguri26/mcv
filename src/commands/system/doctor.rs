@@ -32,8 +32,6 @@ fn sources_line(cfg: &Config) -> String {
 /// Environment diagnosis: Java match / token validity / duplicate mods / config
 pub async fn run(json: bool) -> Result<()> {
     let dir = std::env::current_dir()?;
-    let inst = Instance::load(&dir).ok();
-    let lock = Lock::load(&dir).ok();
     let cfg = Config::load()?;
 
     let mut items: Vec<serde_json::Value> = Vec::new();
@@ -43,6 +41,33 @@ pub async fn run(json: bool) -> Result<()> {
             issues.push(i);
         }
         items.push(serde_json::json!({ "status": status, "message": msg }));
+    };
+
+    let inst = if dir.join("mcv.toml").try_exists()? {
+        Instance::load(&dir)
+            .map_err(|e| {
+                report(
+                    "error",
+                    format!("Cannot load mcv.toml: {e}"),
+                    Some("invalid mcv.toml".into()),
+                );
+            })
+            .ok()
+    } else {
+        None
+    };
+    let lock = if dir.join("mcv.lock").try_exists()? {
+        Lock::load(&dir)
+            .map_err(|e| {
+                report(
+                    "error",
+                    format!("Cannot load mcv.lock: {e}"),
+                    Some("invalid mcv.lock".into()),
+                );
+            })
+            .ok()
+    } else {
+        None
     };
 
     // 1. Instance context
@@ -95,7 +120,18 @@ pub async fn run(json: bool) -> Result<()> {
                 if !path.exists() {
                     continue;
                 }
-                let facts = crate::mc::jarfacts::read_cached(&m.sha1, &path).ok();
+                if !m.filename.ends_with(".jar") {
+                    continue;
+                }
+                let facts = crate::mc::jarfacts::read_cached(&m.sha1, &path)
+                    .map_err(|e| {
+                        report(
+                            "error",
+                            format!("Cannot verify {}: {e}", m.filename),
+                            Some(format!("unverified {}", m.filename)),
+                        );
+                    })
+                    .ok();
                 entries.push((m.slug.clone(), m.filename.clone(), m.side.clone(), facts));
             }
         }
@@ -161,7 +197,7 @@ pub async fn run(json: bool) -> Result<()> {
         if let Some(l) = &lock {
             report("ok", format!("lock: {} mods pinned", l.mods.len()), None);
         }
-    } else {
+    } else if !dir.join("mcv.toml").try_exists()? {
         report(
             "info",
             "current directory is not an mcv instance (run 'mcv init' to create one)".to_string(),

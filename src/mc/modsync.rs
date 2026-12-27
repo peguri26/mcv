@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::server_pack::utils::{checked_destination, checked_plan_path, safe_destination};
+use crate::mc::modpack::{Operation, commit_transaction};
+use crate::mc::source::canonical;
+use crate::server_pack::utils::{
+    UPGRADE_TRANSACTION_PREFIX, checked_destination, checked_plan_path,
+};
 use anyhow::{Context, Result, bail};
 
 use crate::core::instance::Instance;
-use crate::core::lock::Lock;
+use crate::core::lock::{Lock, LockedMod};
 use crate::net::download::{Downloader, Job};
 use crate::util;
 
@@ -18,25 +22,70 @@ pub enum SideFilter {
     ServerOnly,
 }
 
-/// Collapse entries that resolve to the same destination file, keeping the declared one.
-///
-/// Two lock entries pointing at one path make `sync`/`verify` oscillate between their hashes.
-fn dedupe_destinations(lock: &mut Lock) {
-    let mut keep: Vec<crate::core::lock::LockedMod> = Vec::new();
-    for m in lock.mods.drain(..) {
-        match keep
-            .iter_mut()
-            .find(|k| k.path == m.path && k.filename == m.filename)
-        {
-            Some(existing) => {
-                if m.declared && !existing.declared {
-                    *existing = m;
+/// Lock entries are file identities. Resolve the graph's source-qualified
+/// names to indices without collapsing same-named files in different paths.
+struct LockGraph<'a> {
+    lock: &'a Lock,
+    aliases: HashMap<String, Vec<usize>>,
+}
+
+impl<'a> LockGraph<'a> {
+    fn new(lock: &'a Lock) -> Self {
+        let mut aliases = HashMap::<String, Vec<usize>>::new();
+        for (i, m) in lock.mods.iter().enumerate() {
+            if m.project_id.is_empty() && !m.declared {
+                continue;
+            }
+            for key in m.keys() {
+                let matches = aliases.entry(key).or_default();
+                if matches.last() != Some(&i) {
+                    matches.push(i);
                 }
             }
-            None => keep.push(m),
         }
+        // A pack can include auxiliary files for a declared project. An
+        // edge to that project requires its declared entry, not each file.
+        for matches in aliases.values_mut() {
+            if matches.iter().any(|&i| lock.mods[i].declared) {
+                matches.retain(|&i| lock.mods[i].declared);
+            }
+        }
+        Self { lock, aliases }
     }
-    lock.mods = keep;
+
+    fn declared(&self, inst: &Instance) -> Vec<usize> {
+        inst.dependencies
+            .keys()
+            .filter_map(|name| self.aliases.get(&canonical(name)))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    fn reachable(&self, mut queue: Vec<usize>) -> HashSet<usize> {
+        let mut reached = HashSet::new();
+        while let Some(i) = queue.pop() {
+            if !reached.insert(i) {
+                continue;
+            }
+            let m = &self.lock.mods[i];
+            for dep in &m.dependencies {
+                // Older locks used bare CurseForge slugs. Only fall back when
+                // an exact key is absent and the parent came from CurseForge.
+                let children = self.aliases.get(&canonical(dep)).or_else(|| {
+                    if m.is_curseforge() && !dep.contains(':') {
+                        self.aliases.get(&format!("cf:{dep}"))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(children) = children {
+                    queue.extend(children);
+                }
+            }
+        }
+        reached
+    }
 }
 
 /// Whether a lock entry's file is present and matches its recorded hash.
@@ -69,6 +118,16 @@ fn entry_job(m: &crate::core::lock::LockedMod, dest: PathBuf) -> Job {
     }
 }
 
+fn check_filtered_file(m: &LockedMod, path: &Path, actual: &str) -> Result<()> {
+    if !m.server_unsupported() || !m.sha1.eq_ignore_ascii_case(actual) {
+        bail!(
+            "refusing to remove {}: client-only file does not match a verified lock checksum",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// A declarative, side-effect-free specification of changes required to synchronize an instance.
 #[derive(Debug, Clone)]
 pub struct SyncPlan {
@@ -93,6 +152,19 @@ pub struct SyncPlan {
 }
 
 impl SyncPlan {
+    pub fn metadata_only(target_lock: Lock) -> Self {
+        Self {
+            target_lock,
+            to_download: Vec::new(),
+            unrepairable: Vec::new(),
+            to_delete: Vec::new(),
+            filtered_client_mods: 0,
+            pruned_orphans: 0,
+            updated_mods: 0,
+            added_mods: 0,
+        }
+    }
+
     /// A selected locked file is an installation requirement, even if the source pack
     /// originally marked it optional. If it cannot be repaired, report the incomplete
     /// installation before any downloads, deletions or lock updates take place.
@@ -116,11 +188,35 @@ pub struct SyncReport {
     pub reused: usize,
     pub deleted: usize,
     pub target_mod_count: usize,
-    pub filtered_client_mods: usize,
 }
 
 fn valid_sha1(hash: &str) -> bool {
     hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A plan is still speculative until its staged bytes and metadata can be
+/// published together. Reuse the pack transaction, including its rollback.
+fn planned_change(dir: &Path, path: &Path, metadata: bool) -> Result<Operation> {
+    let relative = path.strip_prefix(dir)?.to_owned();
+    checked_destination(dir, &relative)?;
+    let expected = path
+        .try_exists()?
+        .then(|| util::sha1_file(path))
+        .transpose()?;
+    Ok(Operation {
+        relative,
+        expected,
+        staged: None,
+        metadata,
+    })
+}
+
+fn staged_metadata(dir: &Path, path: PathBuf) -> Result<Operation> {
+    let name = path.file_name().context("missing metadata filename")?;
+    let mut op = planned_change(dir, &dir.join(name), true)?;
+    let sha1 = util::sha1_file(&path)?;
+    op.staged = Some((path, sha1));
+    Ok(op)
 }
 
 pub struct ModSync;
@@ -184,15 +280,10 @@ impl ModSync {
         for m in &lock.mods {
             let dest = m.destination(dir)?;
 
-            let server_unsupported = match m.server_env.as_deref() {
-                Some("unsupported") => true,
-                Some(_) => false,
-                None => m.side == "client",
-            };
-            if side_filter == SideFilter::ServerOnly && server_unsupported {
+            if side_filter == SideFilter::ServerOnly && m.server_unsupported() {
                 filtered_client_mods += 1;
-                // Clean up any client-only mod file from server mods/ folder
-                if dest.exists() {
+                if dest.try_exists()? {
+                    check_filtered_file(m, &dest, &util::sha1_file(&dest)?)?;
                     to_delete.push(dest);
                 }
                 continue;
@@ -213,7 +304,7 @@ impl ModSync {
         for entry in &lock.superseded {
             let relative = crate::server_pack::utils::validate_relative_path(entry)?;
             let path = checked_destination(dir, &relative)?;
-            if path.exists() {
+            if path.try_exists()? {
                 to_delete.push(path);
             }
         }
@@ -235,177 +326,182 @@ impl ModSync {
         })
     }
 
-    /// Plan mod removal and garbage-collect the orphaned transitive dependencies it owned.
-    ///
-    /// Only the *dependency cone of the removed mod* is eligible for pruning: every entry that
-    /// the removed mod could not have brought in is treated as a root and left alone. That keeps
-    /// entries the lock cannot re-derive — modpack installs (nothing is declared in `mcv.toml`),
-    /// `add --no-save` mods, and locks written before dependency edges existed — from being
-    /// mistaken for orphans, while still cascading when the removed mod's subtree becomes
-    /// unreachable.
+    /// Resolve a command argument to one file before changing declarations.
+    pub fn removal_index(lock: &Lock, target: &str) -> Result<usize> {
+        let mut matches = Vec::new();
+        let key = canonical(target);
+        for (i, m) in lock.mods.iter().enumerate() {
+            if m.filename == target
+                || m.relative_path()? == Path::new(target)
+                || m.keys().contains(&key)
+            {
+                matches.push(i);
+            }
+        }
+        match matches.as_slice() {
+            [i] => Ok(*i),
+            [] => bail!("mod '{target}' not found in mcv.lock"),
+            _ => bail!("ambiguous mod '{target}'; specify its full relative path or registry key"),
+        }
+    }
+
+    /// Only dependencies reachable from the selected file can become orphans.
+    /// If a retained root requires the selection, removing it would invalidate
+    /// the lock, so reject the operation before changing any files or edges.
     pub fn plan_remove(
         dir: &Path,
         inst: &Instance,
         lock: &Lock,
-        removed_slug: &str,
+        removed: usize,
     ) -> Result<SyncPlan> {
         lock.validate(dir)?;
-        let mod_deps: HashMap<String, Vec<String>> = lock
-            .mods
-            .iter()
-            .map(|m| (m.slug.clone(), m.dependencies.clone()))
-            .collect();
-
-        // 1. Everything the removed mod can reach (itself included)
-        let mut cone: HashSet<String> = HashSet::new();
-        let mut stack = vec![removed_slug.to_string()];
-        while let Some(slug) = stack.pop() {
-            if cone.insert(slug.clone())
-                && let Some(deps) = mod_deps.get(&slug)
-            {
-                stack.extend(deps.iter().cloned());
-            }
+        let selected = lock.mods.get(removed).context("invalid removal index")?;
+        let graph = LockGraph::new(lock);
+        let cone = graph.reachable(vec![removed]);
+        let mut roots = graph.declared(inst);
+        roots.retain(|i| *i != removed);
+        roots.extend((0..lock.mods.len()).filter(|i| !cone.contains(i)));
+        let keep = graph.reachable(roots);
+        if keep.contains(&removed) {
+            bail!(
+                "cannot remove '{}': another installed mod requires it",
+                selected.key()
+            );
         }
-
-        // 2. Roots: the remaining declared dependencies, plus every entry outside the cone
-        //    (unmanaged entries are roots by construction — the lock is their only home).
-        let mut queue: Vec<String> = inst
-            .dependencies
-            .keys()
-            .filter(|s| s.as_str() != removed_slug)
-            .cloned()
-            .collect();
-        queue.extend(
-            lock.mods
-                .iter()
-                .filter(|m| !cone.contains(&m.slug))
-                .map(|m| m.slug.clone()),
-        );
-
-        let mut reachable: HashSet<String> = HashSet::new();
-        while let Some(slug) = queue.pop() {
-            if reachable.insert(slug.clone())
-                && let Some(deps) = mod_deps.get(&slug)
-            {
-                for dep in deps {
-                    if !reachable.contains(dep) {
-                        queue.push(dep.clone());
-                    }
-                }
-            }
-        }
-
-        // 3. Delete the removed mod and any cone member that nothing else still needs
+        let mut target_lock = lock.clone();
+        target_lock.mods.clear();
         let mut to_delete = Vec::new();
-        let mut pruned_orphans = 0usize;
-        let mut remaining_mods: Vec<crate::core::lock::LockedMod> = Vec::new();
-        let mut dropped: HashSet<String> = HashSet::new();
-        dropped.insert(removed_slug.to_string());
-
-        for m in &lock.mods {
-            if m.slug == removed_slug {
-                let f = m.destination(dir)?;
-                if f.exists() {
-                    to_delete.push(f);
-                }
-                continue;
-            }
-            if reachable.contains(&m.slug) || !cone.contains(&m.slug) {
-                remaining_mods.push(m.clone());
+        for (i, m) in lock.mods.iter().enumerate() {
+            if keep.contains(&i) {
+                target_lock.mods.push(m.clone());
             } else {
                 let f = m.destination(dir)?;
-                if f.exists() {
+                if f.try_exists()? {
                     to_delete.push(f);
                 }
-                dropped.insert(m.slug.clone());
-                pruned_orphans += 1;
             }
         }
-
-        // 4. Drop dangling edges so a later `update` does not silently reinstall them, and say
-        //    so when a mod the user is keeping loses a dependency it declared.
-        for m in &mut remaining_mods {
-            if m.dependencies.iter().any(|d| dropped.contains(d)) {
-                let lost: Vec<String> = m
-                    .dependencies
-                    .iter()
-                    .filter(|d| dropped.contains(*d))
-                    .cloned()
-                    .collect();
-                for dep in &lost {
-                    if *dep == removed_slug {
-                        crate::util::warn(format!(
-                            "'{}' requires the mod you removed ('{removed_slug}') and will not load without it",
-                            m.name
-                        ));
-                    } else {
-                        crate::util::warn(format!(
-                            "'{}' depended on '{dep}', which was pruned as an orphan",
-                            m.name
-                        ));
-                    }
-                }
-                m.dependencies.retain(|d| !dropped.contains(d));
-            }
-        }
-        let mut target_lock = Lock {
-            version: lock.version,
-            minecraft: lock.minecraft.clone(),
-            solve: lock.solve.clone(),
-            superseded: lock.superseded.clone(),
-            mods: remaining_mods,
-        };
-        dedupe_destinations(&mut target_lock);
-
         Ok(SyncPlan {
-            to_download: Vec::new(),
-            unrepairable: Vec::new(),
             to_delete,
-            target_lock,
-            filtered_client_mods: 0,
-            pruned_orphans,
-            updated_mods: 0,
-            added_mods: 0,
+            pruned_orphans: lock.mods.len() - keep.len() - 1,
+            ..SyncPlan::metadata_only(target_lock)
         })
     }
 
-    /// Entries the lock owns but `mcv.toml` does not declare and no declared mod reaches:
-    /// modpack installs, local files and `--no-save` additions.
-    pub fn unmanaged_entries(inst: &Instance, lock: &Lock) -> Vec<crate::core::lock::LockedMod> {
-        let mod_deps: HashMap<String, Vec<String>> = lock
-            .mods
-            .iter()
-            .map(|m| (m.slug.clone(), m.dependencies.clone()))
+    /// Carry lock-only mods and the dependencies they still need. A pack may
+    /// have multiple files with the same name in different directories, so
+    /// compare only registry identities, and only against the new resolution.
+    pub fn merge_entries(
+        inst: &Instance,
+        lock: &Lock,
+        resolved: &[LockedMod],
+        with_dependencies: bool,
+    ) -> Vec<LockedMod> {
+        let graph = LockGraph::new(lock);
+        // Editing mcv.toml can remove a root. Its previous closure still
+        // belongs to the resolver and may now be obsolete.
+        let mut declared = graph.declared(inst);
+        declared.extend(
+            lock.mods
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| m.declared.then_some(i)),
+        );
+        let managed = graph.reachable(declared);
+        let mut roots: Vec<_> = (0..lock.mods.len())
+            .filter(|i| !managed.contains(i))
             .collect();
-        let mut reachable: HashSet<String> = HashSet::new();
-        let mut queue: Vec<String> = inst.dependencies.keys().cloned().collect();
-        while let Some(slug) = queue.pop() {
-            if reachable.insert(slug.clone())
-                && let Some(deps) = mod_deps.get(&slug)
-            {
-                queue.extend(deps.iter().cloned());
+
+        let mut mods = resolved.to_vec();
+        let mut replaced = HashSet::new();
+        for new in &mut mods {
+            let previous = lock
+                .mods
+                .iter()
+                .enumerate()
+                .filter(|(_, old)| new.is_same_project(old))
+                .max_by_key(|(_, old)| {
+                    (
+                        old.declared,
+                        old.path == new.path,
+                        old.filename == new.filename,
+                    )
+                });
+            let Some((i, old)) = previous else { continue };
+            replaced.insert(i);
+            if !with_dependencies {
+                // --no-deps skips discovery. It does not revoke ownership of
+                // the installed dependencies of projects we still select.
+                roots.push(i);
+                if old.version_id == new.version_id && old.sha1.eq_ignore_ascii_case(&new.sha1) {
+                    new.dependencies.clone_from(&old.dependencies);
+                }
             }
         }
-        lock.mods
-            .iter()
-            .filter(|m| !reachable.contains(&m.slug))
-            .cloned()
-            .collect()
+        let carried = graph.reachable(roots);
+        for (i, m) in lock.mods.iter().enumerate() {
+            if carried.contains(&i) && !replaced.contains(&i) {
+                let mut retained = m.clone();
+                // A former direct dependency may now only be needed by a
+                // manual installation. It no longer owns a declaration.
+                retained.declared = false;
+                mods.push(retained);
+            }
+        }
+        mods
     }
 
-    /// Apply the synchronization plan: download missing artifacts, delete obsolete files, and
-    /// save the updated lockfile.
-    ///
-    /// Downloads come first on purpose: a plan that replaces a mod schedules the old jar for
-    /// deletion and the new one for download, so deleting first meant one failed transfer left
-    /// the instance with neither jar while the lock still described the old one.
+    /// Install only the local artifact. Adding a file with --no-fetch must
+    /// never fetch unrelated missing mods or process pending deletions.
+    pub async fn install_local(
+        dl: &Downloader,
+        dir: &Path,
+        lock: Lock,
+        index: usize,
+        source: &Path,
+    ) -> Result<()> {
+        let entry = lock.mods.get(index).context("missing local lock entry")?;
+        let sha1 = entry.sha1.clone();
+        let dest = entry.destination(dir)?;
+        let mut to_download = Vec::new();
+        if !entry_file_ok(&dest, entry) {
+            if dest.try_exists()? {
+                bail!(
+                    "refusing to overwrite an existing local file: {}",
+                    dest.display()
+                );
+            }
+            to_download.push(entry_job(entry, dest));
+        }
+        let plan = SyncPlan {
+            to_download,
+            added_mods: 1,
+            ..SyncPlan::metadata_only(lock)
+        };
+        Self::apply_changes(dl, dir, &plan, None, Some((source, &sha1))).await?;
+        Ok(())
+    }
+
     pub async fn apply(dl: &Downloader, dir: &Path, plan: &SyncPlan) -> Result<SyncReport> {
+        Self::apply_changes(dl, dir, plan, None, None).await
+    }
+
+    /// Stage downloads, local files, removals and metadata in one transaction.
+    /// A failed removal must neither clear the retry list nor publish a new lock.
+    pub async fn apply_changes(
+        dl: &Downloader,
+        dir: &Path,
+        plan: &SyncPlan,
+        declaration: Option<&Instance>,
+        local: Option<(&Path, &str)>,
+    ) -> Result<SyncReport> {
         plan.ensure_repairable()?;
         plan.target_lock.validate(dir)?;
         let mut destinations = HashMap::new();
         for m in &plan.target_lock.mods {
             destinations.insert(m.destination(dir)?, m);
         }
+        let mut operations = Vec::new();
         let mut job_paths = HashSet::new();
         for job in &plan.to_download {
             checked_plan_path(dir, &job.dest)?;
@@ -423,18 +519,49 @@ impl ModSync {
             if job.url != m.url || job.sha1.as_deref() != expected_hash {
                 bail!("download job does not match the lock");
             }
+            let op = planned_change(dir, &job.dest, false)?;
+            if let Some((_, hash)) = local
+                && m.sha1.eq_ignore_ascii_case(hash)
+                && op.expected.is_some()
+            {
+                bail!(
+                    "refusing to overwrite an existing local file: {}",
+                    job.dest.display()
+                );
+            }
+            operations.push(op);
         }
+        let mut deleted = 0;
         for path in &plan.to_delete {
             checked_plan_path(dir, path)?;
-            if job_paths.contains(path) {
-                bail!("synchronization would both download and delete an artifact");
+            if !job_paths.insert(path.clone()) {
+                bail!("duplicate synchronization destination");
+            }
+            let op = planned_change(dir, path, false)?;
+            if let Some(hash) = &op.expected {
+                // A side-filtered file remains in the universal lock. Check
+                // its bytes again in case they changed after planning.
+                if let Some(m) = destinations.get(path) {
+                    check_filtered_file(m, path, hash)?;
+                }
+                deleted += 1;
+                operations.push(op);
             }
         }
+        let staging = tempfile::Builder::new()
+            .prefix(UPGRADE_TRANSACTION_PREFIX)
+            .tempdir_in(dir)?;
+        if let Some(inst) = declaration {
+            let staged = staging.path().join("mcv.toml");
+            std::fs::write(&staged, toml::to_string_pretty(inst)?)?;
+            operations.push(staged_metadata(dir, staged)?);
+        }
+        plan.target_lock.save(staging.path())?;
+        operations.push(staged_metadata(dir, staging.path().join("mcv.lock"))?);
 
         let mut reused = 0usize;
         let mut downloaded = 0usize;
         if !plan.to_download.is_empty() {
-            let staging = tempfile::tempdir_in(dir)?;
             let mut staged_jobs = Vec::new();
             let mut original_by_stage = HashMap::new();
             for (i, job) in plan.to_download.iter().enumerate() {
@@ -446,8 +573,21 @@ impl ModSync {
                     sha1: job.sha1.clone(),
                 });
             }
+            let mut pending = Vec::new();
+            for job in &staged_jobs {
+                if let Some((source, hash)) = local
+                    && job
+                        .sha1
+                        .as_deref()
+                        .is_some_and(|sha1| sha1.eq_ignore_ascii_case(hash))
+                {
+                    std::fs::copy(source, &job.dest)?;
+                } else {
+                    pending.push(job.clone());
+                }
+            }
             let (copied, jobs) =
-                Self::reuse_cached_jars(&crate::core::paths::jar_cache_dir(), &staged_jobs);
+                Self::reuse_cached_jars(&crate::core::paths::jar_cache_dir(), &pending);
             reused = copied;
             if reused > 0 {
                 util::info(format!(
@@ -515,52 +655,26 @@ impl ModSync {
             }
             downloaded += dl.download_many(generic).await?;
 
-            // All downloads must have succeeded before touching any existing destination.
-            plan.target_lock.validate(dir)?;
-            for path in &plan.to_delete {
-                checked_plan_path(dir, path)?;
-            }
-            for job in &staged_jobs {
-                let original = original_by_stage
-                    .get(&job.dest)
-                    .context("missing destination")?;
-                checked_plan_path(dir, original)?;
+            // Download operations are first, in the original plan order.
+            for (op, job) in operations.iter_mut().zip(staged_jobs) {
                 let meta = std::fs::symlink_metadata(&job.dest)?;
                 if !meta.is_file() || meta.file_type().is_symlink() {
                     bail!("staged artifact is not a regular file");
                 }
-                if let Some(expected) = &job.sha1
-                    && !util::sha1_file(&job.dest)?.eq_ignore_ascii_case(expected)
+                let hash = util::sha1_file(&job.dest)?;
+                if job
+                    .sha1
+                    .is_some_and(|expected| !hash.eq_ignore_ascii_case(&expected))
                 {
                     bail!("staged artifact SHA-1 mismatch");
                 }
-            }
-            for job in staged_jobs {
-                let original = original_by_stage
-                    .get(&job.dest)
-                    .context("missing destination")?;
-                checked_plan_path(dir, original)?;
-                let relative = original
-                    .strip_prefix(dir)
-                    .context("destination is outside instance")?;
-                let destination = safe_destination(dir, relative)?;
-                std::fs::rename(&job.dest, destination)?;
+                op.staged = Some((job.dest, hash));
             }
         }
-
-        let mut deleted = 0usize;
-        for path in &plan.to_delete {
-            checked_plan_path(dir, path)?;
-            if path.exists() {
-                if let Err(e) = std::fs::remove_file(path) {
-                    util::warn(format!(
-                        "failed to remove obsolete file {}: {e}",
-                        path.display()
-                    ));
-                } else {
-                    deleted += 1;
-                }
-            }
+        plan.target_lock.validate(dir)?;
+        commit_transaction(dir, staging, &operations)?;
+        if declaration.is_some() {
+            crate::core::registry::track_instance(dir);
         }
 
         if plan.filtered_client_mods > 0 {
@@ -570,15 +684,11 @@ impl ModSync {
             ));
         }
 
-        plan.target_lock.validate(dir)?;
-        plan.target_lock.save(dir)?;
-
         Ok(SyncReport {
             downloaded,
             reused,
             deleted,
             target_mod_count: plan.target_lock.mods.len(),
-            filtered_client_mods: plan.filtered_client_mods,
         })
     }
 }
@@ -587,7 +697,6 @@ impl ModSync {
 mod tests {
     use super::*;
     use crate::core::instance::InstanceSection;
-    use crate::core::lock::LockedMod;
     use std::collections::BTreeMap;
 
     fn test_mod(slug: &str, filename: &str, sha1: &str, deps: &[&str], side: &str) -> LockedMod {
@@ -646,46 +755,113 @@ mod tests {
             "same project id under different slugs must be recognised"
         );
 
-        let mut target = Lock::new("1.21.1", "");
-        target.mods.push(pack_entry);
-        if let Some(existing) = target
-            .mods
-            .iter_mut()
-            .find(|e| e.is_same_project(&canonical))
-        {
-            *existing = canonical.clone();
-        } else {
-            target.mods.push(canonical.clone());
-        }
-        dedupe_destinations(&mut target);
-
-        assert_eq!(
-            target.mods.len(),
-            1,
-            "one entry per project: {:?}",
-            target
-                .mods
-                .iter()
-                .map(|m| m.slug.clone())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(target.mods[0].sha1, util::sha1_hex(b"new"));
+        let mut lock = Lock::new("1.21.1", "");
+        lock.mods.push(pack_entry);
+        let merged = ModSync::merge_entries(&test_instance(&[]), &lock, &[canonical], true);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].sha1, util::sha1_hex(b"new"));
     }
 
     #[test]
-    fn dedupe_destinations_keeps_the_declared_entry() {
+    fn merge_preserves_local_paths_and_dependencies_of_lock_only_additions() {
         let mut lock = Lock::new("1.21.1", "");
-        let mut first = test_mod("AANobbMI", "sodium.jar", "hash-a", &[], "client");
-        first.project_id = "AANobbMI".to_string();
-        let mut second = test_mod("sodium", "sodium.jar", "hash-b", &[], "client");
-        second.project_id = "AANobbMI".to_string();
-        second.declared = true;
-        lock.mods.push(first);
-        lock.mods.push(second);
+        let mut root = test_mod("root", "same.jar", "old", &["shared"], "both");
+        lock.mods.push(root.clone());
+        lock.mods
+            .push(test_mod("manual", "manual.jar", "m", &["shared"], "both"));
+        lock.mods
+            .push(test_mod("shared", "shared.jar", "s", &[], "both"));
+        for path in ["a", "b"] {
+            let mut local = test_mod("same.jar", "same.jar", path, &[], "both");
+            local.project_id.clear();
+            local.path = path.to_owned();
+            lock.mods.push(local);
+        }
+        root.dependencies.clear();
+        let merged = ModSync::merge_entries(&test_instance(&[("root", "*")]), &lock, &[root], true);
+        assert_eq!(merged.len(), 5);
+        assert!(merged[0].dependencies.is_empty());
+        assert_eq!(merged[2].key(), "shared");
+        assert_eq!(merged[3].path, "a");
+        assert_eq!(merged[4].path, "b");
+        assert!(crate::mc::plan::superseded_entries(&lock, &merged).is_empty());
+    }
 
-        dedupe_destinations(&mut lock);
-        assert_eq!(lock.mods.len(), 1, "one destination path, one entry");
-        assert!(lock.mods[0].declared, "the declared entry wins");
+    #[test]
+    fn no_deps_keeps_the_previous_closure_and_edges_of_an_existing_root() {
+        let mut lock = Lock::new("1.21.1", "");
+        let mut a = test_mod("a", "a.jar", "v1", &["lib"], "both");
+        a.declared = true;
+        lock.mods.push(a.clone());
+        lock.mods
+            .push(test_mod("lib", "lib.jar", "v1", &["child"], "both"));
+        lock.mods
+            .push(test_mod("child", "child.jar", "v1", &[], "both"));
+        // A solve without dependency discovery need not rediscover a's edges.
+        a.dependencies.clear();
+        let mut b = test_mod("b", "b.jar", "v1", &[], "both");
+        b.declared = true;
+        let inst = test_instance(&[("a", "*"), ("b", "*")]);
+        let merged = ModSync::merge_entries(&inst, &lock, &[a, b], false);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].dependencies, ["lib"]);
+        assert_eq!(merged[2].key(), "lib");
+        assert_eq!(merged[2].dependencies, ["child"]);
+        assert_eq!(merged[3].key(), "child");
+        assert!(crate::mc::plan::superseded_entries(&lock, &merged).is_empty());
+    }
+
+    #[test]
+    fn relock_after_removing_a_declaration_prunes_only_its_exclusive_closure() {
+        let mut lock = Lock::new("1.21.1", "");
+        let mut a = test_mod("a", "a.jar", "a", &["lib", "shared"], "both");
+        a.declared = true;
+        lock.mods.push(a);
+        lock.mods
+            .push(test_mod("lib", "lib.jar", "l", &["child"], "both"));
+        lock.mods
+            .push(test_mod("child", "child.jar", "c", &[], "both"));
+        lock.mods
+            .push(test_mod("shared", "shared.jar", "s", &[], "both"));
+        lock.mods
+            .push(test_mod("manual", "manual.jar", "m", &["shared"], "both"));
+        let inst = test_instance(&[]);
+        let merged = ModSync::merge_entries(&inst, &lock, &[], true);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].key(), "shared");
+        assert_eq!(merged[1].key(), "manual");
+        assert_eq!(
+            crate::mc::plan::superseded_entries(&lock, &merged),
+            ["mods/a.jar", "mods/lib.jar", "mods/child.jar"]
+        );
+        lock.mods = merged;
+        assert_eq!(
+            crate::mc::plan::lock_state(&inst, &lock, &Default::default()),
+            crate::mc::plan::LockState::Current
+        );
+    }
+
+    #[test]
+    fn removal_distinguishes_sources_and_preserves_required_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = Lock::new("1.21.1", "");
+        let mut cf = test_mod("jei", "cf.jar", "cf", &[], "both");
+        cf.project_id = "cf:238222".into();
+        lock.mods.push(test_mod("jei", "mr.jar", "mr", &[], "both"));
+        lock.mods.push(cf);
+        lock.mods
+            .push(test_mod("parent", "parent.jar", "p", &["cf:jei"], "both"));
+        let inst = test_instance(&[("parent", "*")]);
+        assert_eq!(ModSync::removal_index(&lock, "cf:238222").unwrap(), 1);
+        assert_eq!(ModSync::removal_index(&lock, "cf:jei").unwrap(), 1);
+        assert_eq!(ModSync::removal_index(&lock, "jei").unwrap(), 0);
+        assert!(ModSync::plan_remove(dir.path(), &inst, &lock, 1).is_err());
+        let plan = ModSync::plan_remove(dir.path(), &inst, &lock, 0).unwrap();
+        assert_eq!(plan.target_lock.mods[0].key(), "cf:jei");
+        assert_eq!(plan.target_lock.mods.len(), 2);
+        let carried = ModSync::merge_entries(&inst, &lock, &[], true);
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].key(), "jei");
     }
 
     #[test]
@@ -910,6 +1086,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changed_local_source_does_not_publish_any_staged_file_or_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let lock_path = dir.join("mcv.lock");
+        let toml_path = dir.join("mcv.toml");
+        let source = dir.join("incoming.jar");
+        let old = dir.join("old.jar");
+        std::fs::write(&source, b"changed after planning").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&toml_path, toml::to_string(&test_instance(&[])).unwrap()).unwrap();
+        let mut lock = Lock::new("1.21.1", "");
+        lock.superseded.push("old.jar".to_owned());
+        lock.save(dir).unwrap();
+        let before_lock = std::fs::read(&lock_path).unwrap();
+        let before_toml = std::fs::read(&toml_path).unwrap();
+
+        let m = test_mod("new", "new.jar", "planned", &[], "both");
+        let expected = m.sha1.clone();
+        lock.mods.push(m);
+        let plan = ModSync::plan_sync(dir, &lock, SideFilter::All).unwrap();
+        let inst = test_instance(&[("new", "*")]);
+        let dl = Downloader::new(&crate::core::config::Config::default());
+        let err = ModSync::apply_changes(&dl, dir, &plan, Some(&inst), Some((&source, &expected)))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("staged artifact SHA-1 mismatch"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read(&lock_path).unwrap(), before_lock);
+        assert_eq!(std::fs::read(&toml_path).unwrap(), before_toml);
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert!(!dir.join("mods/new.jar").exists());
+    }
+
+    #[tokio::test]
     async fn unrepairable_selected_local_files_block_all_sync_mutations() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -977,7 +1189,7 @@ mod tests {
         lock.mods.push(test_mod(
             "sodium",
             "sodium.jar",
-            "sha1-sodium",
+            "client mod content",
             &[],
             "client",
         ));
@@ -999,6 +1211,30 @@ mod tests {
         assert_eq!(plan.to_download[0].dest, mods_dir.join("fabric-api.jar"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn server_filter_preserves_modified_or_unverified_client_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("mods")).unwrap();
+        let client = root.join("mods/client.jar");
+        std::fs::write(&client, b"original").unwrap();
+        let mut lock = Lock::new("1.21.1", "");
+        lock.mods
+            .push(test_mod("client", "client.jar", "original", &[], "client"));
+        lock.save(root).unwrap();
+        let original = std::fs::read(root.join("mcv.lock")).unwrap();
+        let plan = ModSync::plan_sync(root, &lock, SideFilter::ServerOnly).unwrap();
+        std::fs::write(&client, b"user changes").unwrap();
+        let err = ModSync::plan_sync(root, &lock, SideFilter::ServerOnly).unwrap_err();
+        assert!(err.to_string().contains("client.jar"));
+        let dl = Downloader::new(&crate::core::config::Config::default());
+        assert!(ModSync::apply(&dl, root, &plan).await.is_err());
+        lock.mods[0].sha1.clear();
+        assert!(ModSync::plan_sync(root, &lock, SideFilter::ServerOnly).is_err());
+        assert_eq!(std::fs::read(&client).unwrap(), b"user changes");
+        assert_eq!(std::fs::read(root.join("mcv.lock")).unwrap(), original);
     }
 
     #[test]
@@ -1027,7 +1263,7 @@ mod tests {
         // Only mod-c remains in declared dependencies (mod-a removed)
         let inst = test_instance(&[("mod-c", "*")]);
 
-        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "mod-a").unwrap();
+        let plan = ModSync::plan_remove(&tmp, &inst, &lock, 0).unwrap();
 
         // Both mod-a and orphaned mod-b must be scheduled for deletion
         assert_eq!(plan.to_delete.len(), 2);
@@ -1084,7 +1320,7 @@ mod tests {
         // Mod A removed, Mod C remains
         let inst = test_instance(&[("mod-c", "*")]);
 
-        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "mod-a").unwrap();
+        let plan = ModSync::plan_remove(&tmp, &inst, &lock, 0).unwrap();
 
         // Only mod-a should be deleted. mod-shared must be preserved because mod-c still needs it!
         assert_eq!(plan.to_delete, vec![mods_dir.join("mod-a.jar")]);
@@ -1121,7 +1357,7 @@ mod tests {
 
         let inst = test_instance(&[]);
 
-        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "mod-a").unwrap();
+        let plan = ModSync::plan_remove(&tmp, &inst, &lock, 0).unwrap();
         assert_eq!(plan.to_delete, vec![mods_dir.join("mod-a.jar")]);
 
         // custom.jar must be preserved in lock
@@ -1154,7 +1390,7 @@ mod tests {
         std::fs::write(mods_dir.join("beta.jar"), b"b").unwrap();
 
         let inst = test_instance(&[]);
-        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "P7dR8mSH").unwrap();
+        let plan = ModSync::plan_remove(&tmp, &inst, &lock, 1).unwrap();
 
         assert_eq!(plan.to_delete, vec![mods_dir.join("beta.jar")]);
         assert_eq!(plan.pruned_orphans, 0, "pack entries are not orphans");
@@ -1187,7 +1423,7 @@ mod tests {
         }
 
         let inst = test_instance(&[("a", "*")]);
-        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "b").unwrap();
+        let plan = ModSync::plan_remove(&tmp, &inst, &lock, 2).unwrap();
 
         assert_eq!(plan.to_delete, vec![mods_dir.join("b.jar")]);
         let remaining: Vec<String> = plan
@@ -1202,31 +1438,14 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_remove_strips_dangling_dependency_edges() {
-        let tmp = std::env::temp_dir().join(format!("mcv-test-sync-{}", util::uuid_v4()));
-        std::fs::create_dir_all(tmp.join("mods")).unwrap();
-
+    fn test_plan_remove_rejects_dangling_dependency_edges() {
+        let tmp = tempfile::tempdir().unwrap();
         let mut lock = Lock::new("1.21.1", "");
         lock.mods.push(test_mod("a", "a.jar", "sa", &["b"], "both"));
         lock.mods.push(test_mod("b", "b.jar", "sb", &[], "both"));
-
-        // `b` was declared too, now removed by the user
         let inst = test_instance(&[("a", "*")]);
-        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "b").unwrap();
-
-        let a = plan
-            .target_lock
-            .mods
-            .iter()
-            .find(|m| m.slug == "a")
-            .expect("a must remain");
-        assert!(
-            a.dependencies.is_empty(),
-            "dangling edge to the removed mod must be stripped: {:?}",
-            a.dependencies
-        );
-
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(ModSync::plan_remove(tmp.path(), &inst, &lock, 1).is_err());
+        assert_eq!(lock.mods[0].dependencies, ["b"]);
     }
 
     #[test]
@@ -1268,7 +1487,7 @@ mod tests {
 
         // Remove Mod A, Mod C remains declared
         let inst = test_instance(&[("mod-c", "*")]);
-        let plan = ModSync::plan_remove(&tmp, &inst, &lock, "mod-a").unwrap();
+        let plan = ModSync::plan_remove(&tmp, &inst, &lock, 0).unwrap();
 
         // Mod A deleted, Mod B (only needed by A) pruned!
         // Mod Common must NOT be deleted because Mod C still reaches it!

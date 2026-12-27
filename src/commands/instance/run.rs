@@ -41,7 +41,10 @@ pub async fn run(
     };
 
     // 1. Ensure vanilla version is installed
-    let vanilla = crate::mc::version::ensure_version(&dl, &inst.instance.minecraft, None).await?;
+    let mut lock = Lock::load_or_new(&dir)?;
+    let spec = crate::mc::version::locked_selection(&inst.instance.minecraft, &lock)
+        .unwrap_or(&inst.instance.minecraft);
+    let vanilla = crate::mc::version::ensure_version(&dl, spec, None).await?;
 
     // 1b. Ensure loader is installed
     let root_id = super::ensure_client_loader(
@@ -59,7 +62,6 @@ pub async fn run(
         .as_ref()
         .map(|c| c.sha1.clone())
         .unwrap_or_default();
-    let mut lock = Lock::load_or_new(&dir)?;
     record_client_runtime(
         &mut lock,
         &vanilla.id,

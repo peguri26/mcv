@@ -70,6 +70,7 @@ impl TargetPlan {
         TargetPlan {
             mods,
             solve: SolveLock {
+                minecraft_spec: None,
                 loader: target.loader.clone(),
                 prerelease: prerelease_name(target.prerelease).to_string(),
                 // Which routes answered is a property of the installation, not of the target, so the
@@ -166,18 +167,14 @@ pub fn superseded_entries(previous: &Lock, mods: &[LockedMod]) -> Vec<String> {
     let mut out: Vec<String> = previous
         .superseded
         .iter()
-        .filter(|entry| {
-            !mods
-                .iter()
-                .any(|m| format!("{}/{}", m.path, m.filename) == **entry)
-        })
+        .filter(|entry| !mods.iter().any(|m| m.relative_name() == **entry))
         .cloned()
         .collect();
     for old in &previous.mods {
         let still_wanted = mods
             .iter()
             .any(|m| m.path == old.path && m.filename == old.filename);
-        let entry = format!("{}/{}", old.path, old.filename);
+        let entry = old.relative_name();
         if !still_wanted && !out.contains(&entry) {
             out.push(entry);
         }
@@ -246,6 +243,15 @@ pub fn lock_state(inst: &Instance, lock: &Lock, request: &SolveRequest) -> LockS
     }
 }
 
+pub(crate) fn check_declaration(inst: &Instance, lock: &Lock) -> anyhow::Result<()> {
+    match lock_state(inst, lock, &SolveRequest::default()) {
+        LockState::Current => Ok(()),
+        LockState::Stale(reason) | LockState::Unverifiable(reason) => {
+            anyhow::bail!("mcv.lock does not match mcv.toml: {reason}")
+        }
+    }
+}
+
 /// Declared requirements the lock cannot be checked against.
 ///
 /// A local jar (or a pack index that omitted it) carries no version number, so a declared range
@@ -277,7 +283,13 @@ pub fn lock_unverifiable(inst: &Instance, lock: &Lock) -> Option<String> {
 /// This is uv's `--check`: only the declaration and its constraints decide, so **a newly released
 /// mod version does not make a lock stale**. Entirely offline, which is what lets it gate CI.
 pub fn lock_staleness(inst: &Instance, lock: &Lock, request: &SolveRequest) -> Option<String> {
-    if lock.minecraft.id != inst.instance.minecraft {
+    let spec = &inst.instance.minecraft;
+    let matches = if crate::mc::version::is_selector(spec) {
+        crate::mc::version::locked_selection(spec, lock).is_some()
+    } else {
+        lock.minecraft.id == *spec
+    };
+    if !matches {
         return Some(format!(
             "lock targets minecraft {}, the instance declares {}",
             lock.minecraft.id, inst.instance.minecraft
@@ -367,9 +379,8 @@ fn prerelease_name(prerelease: Prerelease) -> &'static str {
 /// Changing the target clears `loader_version`: the pinned loader version belongs to the old
 /// Minecraft version, and the command re-pins it for the new one.
 pub fn declaration_delta(inst: &Instance, target: &Target) -> Option<Instance> {
-    let unchanged = inst.instance.minecraft == target.minecraft
-        && inst.instance.loader == target.loader
-        && inst.instance.loader_version.is_none();
+    let unchanged =
+        inst.instance.minecraft == target.minecraft && inst.instance.loader == target.loader;
     if unchanged {
         return None;
     }
@@ -391,10 +402,11 @@ fn side_findings(mods: &[LockedMod], side: SideFilter) -> Vec<Diagnostic> {
     mods.iter()
         .filter(|m| m.side == "client")
         .map(|m| {
+            let key = m.key();
             let parents: Vec<String> = mods
                 .iter()
-                .filter(|p| p.slug != m.slug && p.dependencies.iter().any(|d| d == &m.slug))
-                .map(|p| p.slug.clone())
+                .filter(|p| p.key() != key && p.dependencies.contains(&key))
+                .map(LockedMod::key)
                 .collect();
             Diagnostic {
                 severity: Severity::Warning,
@@ -403,11 +415,11 @@ fn side_findings(mods: &[LockedMod], side: SideFilter) -> Vec<Diagnostic> {
                 } else {
                     DiagnosticKind::ClientOnlyDependency
                 },
-                project: m.slug.clone(),
+                project: key.clone(),
                 required_by: parents,
                 message: format!(
                     "{} is client-only and will not be installed in a server instance",
-                    m.slug
+                    key
                 ),
                 fix: Some("expected: a dedicated server does not need it".to_string()),
             }
@@ -533,7 +545,7 @@ fn change_line(change: &Change, current: &Lock, mods: &[LockedMod]) -> ReportLin
 fn version_label(mods: &[LockedMod], slug: &str, version_id: &str) -> String {
     let found = mods
         .iter()
-        .find(|m| m.slug == slug && (version_id.is_empty() || m.version_id == version_id));
+        .find(|m| m.key() == slug && (version_id.is_empty() || m.version_id == version_id));
     match found {
         Some(m) if !m.version_number.is_empty() => m.version_number.clone(),
         Some(m) => m.version_id.clone(),
@@ -662,6 +674,13 @@ mod tests {
     }
 
     #[test]
+    fn same_pin_keeps_the_exact_loader_build() {
+        let mut inst = Instance::new("t".into(), "1.21.5".into(), "fabric".into());
+        inst.instance.loader_version = Some("0.16.9".into());
+        assert!(declaration_delta(&inst, &target()).is_none());
+    }
+
+    #[test]
     fn pinning_a_new_target_clears_the_loader_version() {
         let mut inst = Instance::new(
             "test".to_string(),
@@ -771,6 +790,17 @@ mod tests {
             .expect("a server mod requiring a client-only dependency");
         assert_eq!(diag.required_by, vec!["server-mod".to_string()]);
         assert_eq!(diag.severity, Severity::Warning);
+    }
+
+    #[test]
+    fn superseded_root_files_are_relative_and_can_be_reactivated() {
+        let mut previous = empty_lock();
+        let mut file = locked("a", "v1", "1.0", "both", &[]);
+        file.path.clear();
+        previous.mods.push(file.clone());
+        previous.superseded = superseded_entries(&previous, &[]);
+        assert_eq!(previous.superseded, ["a.jar"]);
+        assert!(superseded_entries(&previous, &[file]).is_empty());
     }
 
     #[test]
@@ -912,6 +942,7 @@ mod tests {
         let mut lock = empty_lock();
         lock.minecraft.id = "1.21.5".to_string();
         lock.solve = Some(SolveLock {
+            minecraft_spec: None,
             loader: "fabric".to_string(),
             prerelease: "if-necessary".to_string(),
             routes: Vec::new(),
@@ -1124,6 +1155,7 @@ mod tests {
         let inst = inst_with(&[("sodium", "*")]);
         let mut lock = current_lock();
         lock.solve = Some(SolveLock {
+            minecraft_spec: None,
             loader: "fabric".to_string(),
             prerelease: "allow".to_string(),
             routes: Vec::new(),

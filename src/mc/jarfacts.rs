@@ -99,7 +99,9 @@ pub struct JarFacts {
 
 /// Version of the facts this build produces. Bump it whenever [`read`] starts reporting more — a
 /// cache entry that predates a parser change is stale even though the SHA-1 still matches.
-pub const FACTS_FORMAT: u32 = 3;
+// Earlier versions could associate a modified jar with the SHA-1 from its old lock entry.
+// Those records cannot be trusted even if a later installation restores the original bytes.
+pub const FACTS_FORMAT: u32 = 4;
 
 impl Default for JarFacts {
     fn default() -> Self {
@@ -155,6 +157,10 @@ impl JarFacts {
 pub fn read(path: &Path) -> Result<JarFacts> {
     let bytes =
         std::fs::read(path).with_context(|| format!("failed to open {}", path.display()))?;
+    read_bytes(path, &bytes)
+}
+
+fn read_bytes(path: &Path, bytes: &[u8]) -> Result<JarFacts> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .with_context(|| format!("{} is not a readable jar", path.display()))?;
     let mut facts = JarFacts::default();
@@ -219,14 +225,25 @@ fn is_nested_jar(name: &str) -> bool {
 
 /// Facts for a jar by its SHA-1, cached because the bytes never change under a hash.
 ///
-/// `jar` is where the file lives; a missing file is not an error (the lock may describe something
-/// that has not been downloaded yet).
+/// A lock records the expected bytes. Verify the current bytes even for a cache hit and parse
+/// the same buffer on a miss, so a concurrent replacement cannot be cached under the old hash.
 pub fn read_cached(sha1: &str, jar: &Path) -> Result<JarFacts> {
-    if let Some(cached) = cache_load(sha1) {
+    read_cached_in(&default_facts_dir(), sha1, jar)
+}
+
+fn read_cached_in(dir: &Path, sha1: &str, jar: &Path) -> Result<JarFacts> {
+    if sha1.is_empty() {
+        return read(jar);
+    }
+    let bytes = std::fs::read(jar).with_context(|| format!("failed to open {}", jar.display()))?;
+    if !crate::util::sha1_hex(&bytes).eq_ignore_ascii_case(sha1) {
+        bail!("{} does not match its locked SHA-1", jar.display());
+    }
+    if let Some(cached) = cache_load_in(dir, sha1) {
         return Ok(cached);
     }
-    let facts = read(jar)?;
-    cache_store(sha1, &facts)?;
+    let facts = read_bytes(jar, &bytes)?;
+    cache_store_in(dir, sha1, &facts)?;
     Ok(facts)
 }
 
@@ -246,6 +263,7 @@ fn cache_load(sha1: &str) -> Option<JarFacts> {
     cache_load_in(&default_facts_dir(), sha1)
 }
 
+#[cfg(test)]
 pub(crate) fn cache_store(sha1: &str, facts: &JarFacts) -> Result<()> {
     cache_store_in(&default_facts_dir(), sha1, facts)
 }
@@ -896,6 +914,31 @@ versionRange = "[0,)"
         assert!(cache_load_in(&dir, "").is_none());
         assert!(cache_load_in(&dir, "missing").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replaced_jar_cannot_claim_or_read_the_originals_cache_entry() {
+        let cache = tempfile::tempdir().unwrap();
+        let original = jar_with(&[("fabric.mod.json", fabric_json())]);
+        let replaced = jar_with(&[("fabric.mod.json", r#"{"id":"replacement","version":"2"}"#)]);
+        let key = crate::util::sha1_file(&original).unwrap();
+        let dir = cache.path();
+
+        assert!(read_cached_in(dir, &key, &replaced).is_err());
+        assert!(cache_load_in(dir, &key).is_none());
+        // A previous release may have cached mismatched bytes under this key.
+        let mut stale = read(&replaced).unwrap();
+        stale.format = 3;
+        cache_store_in(dir, &key, &stale).unwrap();
+        assert!(cache_load_in(dir, &key).is_none());
+        let good = read_cached_in(dir, &key, &original).unwrap();
+        assert_eq!(good.mods[0].id, "sodium");
+        assert!(read_cached_in(dir, &key, &replaced).is_err());
+        assert_eq!(cache_load_in(dir, &key), Some(good));
+        assert_eq!(
+            read_cached_in(dir, "", &replaced).unwrap().mods[0].id,
+            "replacement"
+        );
     }
 
     // ---- checks ---------------------------------------------------------------------------

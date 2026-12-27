@@ -3,7 +3,7 @@ use crate::core::config::Config;
 use crate::core::instance::{Instance, ModpackSection};
 use crate::core::lock::{Lock, LockedMod};
 use crate::net::download::Downloader;
-use crate::server_pack::models::PackEntry;
+use crate::server_pack::models::{PackEntry, SideType};
 use crate::server_pack::ops::{downloader, generator};
 use crate::server_pack::sources::CurseForgeSource;
 use crate::server_pack::utils::{
@@ -29,6 +29,9 @@ pub(super) struct PackState {
     name: String,
     version: String,
     files: BTreeMap<String, String>,
+    /// Editable pack files are not locked artifacts. Retain their source layer for export.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    overrides: BTreeMap<String, SideType>,
 }
 
 fn sha1(path: &Path) -> Result<String> {
@@ -61,9 +64,19 @@ impl PackState {
         excluded: &BTreeSet<PathBuf>,
     ) -> Result<Self> {
         let mut files = BTreeMap::new();
+        let mut overrides = BTreeMap::new();
         for path in pack_paths(plan)? {
             if !excluded.contains(&path) {
                 files.insert(portable(&path)?, sha1(&checked_destination(dir, &path)?)?);
+                if plan.overrides.contains(&path) && !removable_artifact(&path) {
+                    overrides.insert(
+                        portable(&path)?,
+                        plan.override_sides
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or(SideType::Both),
+                    );
+                }
             }
         }
         Ok(Self {
@@ -72,6 +85,7 @@ impl PackState {
             name: plan.name.clone(),
             version: plan.version.clone(),
             files,
+            overrides,
         })
     }
     fn into_owned(
@@ -107,6 +121,72 @@ fn read_control(dir: &Path, filename: &str) -> Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+pub(crate) fn owns_pack_path(root: &Path, relative: &Path) -> Result<bool> {
+    let Some(bytes) = read_control(root, STATE_FILE)? else {
+        return Ok(false);
+    };
+    let state: PackState = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    let wanted = relative.to_string_lossy().to_lowercase();
+    Ok(state
+        .files
+        .keys()
+        .any(|path| paths_overlap(&path.to_lowercase(), &wanted)))
+}
+
+/// Only include extra files that still belong to this pack. Config and options
+/// are meant to be edited. Never infer ownership of arbitrary new files nearby.
+pub(crate) fn export_overrides(root: &Path) -> Result<BTreeMap<PathBuf, SideType>> {
+    let Some(bytes) = read_control(root, STATE_FILE)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut state: PackState = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    let inst = Instance::load(root)?;
+    let layers = std::mem::take(&mut state.overrides);
+    let owned = state.into_owned(
+        inst.modpack.as_ref().context("Missing pack identity")?,
+        root,
+    )?;
+    let mut out = BTreeMap::new();
+    for (name, side) in layers {
+        let path = validate_relative_path(&name)?;
+        let expected = owned.get(&path).context("Unowned override in pack state")?;
+        let lower = name.to_lowercase();
+        let first = lower.split('/').next().unwrap_or_default();
+        if lower
+            .split('/')
+            .any(|s| s.starts_with('.') || s.ends_with(".tmp") || s.ends_with(".bak"))
+            || crate::server_pack::launch::validate_mod_path(&path).is_err()
+            || matches!(
+                first,
+                "saves"
+                    | "world"
+                    | "world_nether"
+                    | "world_the_end"
+                    | "logs"
+                    | "crash-reports"
+                    | "installer.log"
+            )
+            || path
+                .ancestors()
+                .skip(1)
+                .any(|p| !p.as_os_str().is_empty() && root.join(p).join("level.dat").exists())
+        {
+            continue;
+        }
+        let file = checked_destination(root, &path)?;
+        if !file.try_exists()? {
+            continue;
+        }
+        if !matches!(first, "config" | "options.txt" | "server.properties")
+            && sha1(&file)? != *expected
+        {
+            continue;
+        }
+        out.insert(path, side);
+    }
+    Ok(out)
 }
 
 fn declared_identity(archive: &Path) -> Result<ModpackSection> {
@@ -160,7 +240,7 @@ fn user_managed(inst: &Instance, entry: &LockedMod) -> bool {
         || inst
             .dependencies
             .keys()
-            .any(|key| entry.keys().contains(key) || entry.names(key))
+            .any(|key| entry.keys().contains(&crate::mc::source::canonical(key)))
 }
 
 fn old_owned(
@@ -435,11 +515,11 @@ fn write_metadata(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-struct Operation {
-    relative: PathBuf,
-    expected: Option<String>,
-    staged: Option<(PathBuf, String)>,
-    metadata: bool,
+pub(crate) struct Operation {
+    pub(crate) relative: PathBuf,
+    pub(crate) expected: Option<String>,
+    pub(crate) staged: Option<(PathBuf, String)>,
+    pub(crate) metadata: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -470,7 +550,10 @@ fn prepare_recovery_manifest(
         .map(|(index, op)| {
             let relative_path = if op.metadata {
                 let path = op.relative.to_str().context("Non-UTF8 control path")?;
-                if !matches!(path, INSTANCE | LOCK | STATE_FILE) {
+                if !matches!(
+                    path,
+                    INSTANCE | LOCK | STATE_FILE | crate::server_pack::launch::FILE
+                ) {
                     bail!("Invalid upgrade control path");
                 }
                 path.to_owned()
@@ -505,7 +588,7 @@ fn prepare_recovery_manifest(
     Ok(())
 }
 
-fn require_no_pending_upgrade(dir: &Path) -> Result<()> {
+pub(crate) fn require_no_pending_upgrade(dir: &Path) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry
@@ -592,7 +675,9 @@ fn commit(
             }
             let backup = present.map(|_| backups.join(index.to_string()));
             if let Some(path) = &backup {
-                fs::rename(&dest, path)?;
+                fs::rename(&dest, path).with_context(|| {
+                    format!("Could not move {} to transaction backup", dest.display())
+                })?;
             }
             journal.push(Journal {
                 dest: dest.clone(),
@@ -654,7 +739,11 @@ fn commit(
     Ok(())
 }
 
-fn commit_transaction(dir: &Path, transaction: tempfile::TempDir, ops: &[Operation]) -> Result<()> {
+pub(crate) fn commit_transaction(
+    dir: &Path,
+    transaction: tempfile::TempDir,
+    ops: &[Operation],
+) -> Result<()> {
     if let Err(error) = commit(dir, transaction.path(), ops, None) {
         if error.downcast_ref::<RollbackIncomplete>().is_some() {
             let recovery = transaction.keep();
@@ -789,7 +878,6 @@ pub(super) async fn install_plan(
     // Conflict detection and transfers above write nothing into the instance.
     // Once locked, recheck every original path before publishing any new data.
     let _lock = OutputLock::acquire(dir)?;
-    require_no_pending_upgrade(dir)?;
     plan.validate_output(dir)?;
     verify_install_snapshot(dir, &checked)?;
     let (instance, mut lock) = plan.instance_and_lock(&stage, &receipts)?;
@@ -856,18 +944,11 @@ pub async fn upgrade_zip(dl: &Downloader, dir: &Path, archive: &Path, dry_run: b
             "Cannot start pack upgrade: check for an active operation or an unfinished upgrade before removing a stale .mcvx.lock"
         })?)
     };
-    require_no_pending_upgrade(dir)?;
     let instance_bytes = read_control(dir, INSTANCE)?.context("Missing mcv.toml")?;
     let lock_bytes = read_control(dir, LOCK)?.context("Missing mcv.lock")?;
     let receipt_bytes = read_control(dir, STATE_FILE)?;
     let old_inst = Instance::load(dir)?;
     let old_lock = Lock::load(dir)?;
-    if old_lock.version != 1 {
-        bail!(
-            "Unsupported pack lock schema {}; refusing to downgrade",
-            old_lock.version
-        );
-    }
     let old_identity = old_inst
         .modpack
         .as_ref()
@@ -1122,6 +1203,7 @@ mod tests {
                 source: "modrinth".into(),
                 name: "Pack A".into(),
                 version: "1".into(),
+                overrides: BTreeMap::new(),
                 files: BTreeMap::from([
                     (
                         "mods/old.jar".into(),
@@ -1609,7 +1691,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("Unsupported pack lock schema"), "{error}");
+            assert!(error.contains("Unsupported mcv.lock version"), "{error}");
             assert_eq!(files(&dir), before);
         }
         lock.version = 1;

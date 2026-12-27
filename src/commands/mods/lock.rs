@@ -11,7 +11,7 @@ use crate::mc::plan::{Level, LockState, SolveRequest, TargetPlan, lock_state};
 use crate::mc::resolve::{Declared, Prerelease, Requirement, Target, Upgrade};
 use crate::net::download::Downloader;
 
-/// Arguments shared by `mcv lock` and `mcv pin --lock`.
+/// Options for resolving or checking a lock.
 pub struct Options<'a> {
     pub check: bool,
     pub upgrade: bool,
@@ -31,6 +31,9 @@ pub struct Options<'a> {
 /// `--upgrade-package` are the only things that move a version the lock already pinned.
 pub async fn run(opts: &Options<'_>) -> Result<()> {
     let dir = std::env::current_dir()?;
+    let _guard = (!opts.check)
+        .then(|| crate::server_pack::utils::OutputLock::acquire(&dir))
+        .transpose()?;
     let inst = Instance::load(&dir)?;
     let lock = Lock::load_or_new(&dir)?;
     let prerelease = parse_prerelease(opts.prerelease)?;
@@ -135,8 +138,10 @@ pub async fn solve_and_write(
     if inst.instance.loader == "none" && !inst.dependencies.is_empty() {
         bail!("instance has no mod loader configured, no mods to lock");
     }
+    let dl = Downloader::new(&Config::load()?);
     let target = Target {
-        minecraft: inst.instance.minecraft.clone(),
+        minecraft: crate::mc::version::solve_minecraft(&dl, &inst.instance.minecraft, &lock)
+            .await?,
         loader: inst.instance.loader.clone(),
         prerelease,
         exclude_newer: opts.exclude_newer.map(str::to_string),
@@ -153,27 +158,14 @@ pub async fn solve_and_write(
         bail!("mcv.lock was left unchanged");
     }
 
-    write_lock(dir, inst, lock, &plan, &target).await?;
-    let written = Lock::load(dir)
-        .map(|l| l.mods.len())
-        .unwrap_or(plan.mods.len());
-    crate::util::info(format!("locked {written} mods"));
+    prepare_lock(dir, inst, lock, &plan, &target)
+        .await?
+        .save(dir)?;
+    if !opts.json {
+        let written = Lock::load(dir)?.mods.len();
+        crate::util::info(format!("locked {written} mods"));
+    }
     Ok(())
-}
-
-/// Write the lockfile for a completed plan.
-///
-/// Shared by `mcv lock`, `mcv pin --lock` and `mcv add`: installs the Minecraft version if needed,
-/// then writes `[minecraft]`, `[solve]`, the mods, the carried-over entries and the superseded
-/// record in one pass.
-pub async fn write_lock(
-    dir: &Path,
-    inst: &Instance,
-    lock: Lock,
-    plan: &TargetPlan,
-    target: &Target,
-) -> Result<()> {
-    prepare_lock(dir, inst, lock, plan, target).await?.save(dir)
 }
 
 /// Prepare the resolution without publishing it. An operation that also changes the
@@ -185,10 +177,6 @@ pub(super) async fn prepare_lock(
     plan: &TargetPlan,
     target: &Target,
 ) -> Result<Lock> {
-    // Entries nothing declares (local files, `--no-save` adds, modpack installs) exist only in the
-    // lockfile, so a re-lock has to carry them over instead of rebuilding from mcv.toml alone.
-    let carried = ModSync::unmanaged_entries(inst, &lock);
-
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
     let vanilla = crate::mc::version::ensure_version(&dl, &target.minecraft, None).await?;
@@ -200,15 +188,7 @@ pub(super) async fn prepare_lock(
         .map(|c| c.sha1.clone())
         .unwrap_or_default();
 
-    let mut mods = plan.mods.clone();
-    for entry in carried {
-        if !mods
-            .iter()
-            .any(|m| m.is_same_project(&entry) || m.filename == entry.filename)
-        {
-            mods.push(entry);
-        }
-    }
+    let mods = ModSync::merge_entries(inst, &lock, &plan.mods, target.with_dependencies);
     // Record what the new lock no longer owns *before* overwriting the old entries, otherwise the
     // superseded files become untracked local jars and are never cleaned up again.
     lock.superseded = crate::mc::plan::superseded_entries(&lock, &mods);
@@ -216,6 +196,7 @@ pub(super) async fn prepare_lock(
     // `Source::capabilities` describes what each route *can* answer, and this records what actually
     // did, which is what makes an inherited lock reviewable.
     let mut solve = plan.solve.clone();
+    solve.minecraft_spec = Some(inst.instance.minecraft.clone());
     solve.routes = crate::mc::source::route_specs(dl.curseforge.route);
     lock.solve = Some(solve);
     lock.mods = mods;
@@ -282,7 +263,7 @@ pub fn upgrade_from(opts: &Options<'_>) -> Upgrade {
 
 /// The lock is universal; this only decides which side-specific findings get reported.
 pub fn instance_side(dir: &Path) -> SideFilter {
-    if dir.join("server.jar").exists() {
+    if dir.join(crate::server_pack::launch::FILE).exists() || dir.join("server.jar").exists() {
         SideFilter::ServerOnly
     } else {
         SideFilter::All

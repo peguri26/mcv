@@ -15,11 +15,8 @@ pub async fn run(invert: bool, depth: Option<usize>, no_dedupe: bool, json: bool
     // If lockfile entries lack dependency graph, attempt to hydrate them from Modrinth
     hydrate_dependencies_if_needed(&mut lock).await;
 
-    let mods_by_slug: HashMap<String, LockedMod> = lock
-        .mods
-        .iter()
-        .map(|m| (m.slug.clone(), m.clone()))
-        .collect();
+    let mods_by_slug: HashMap<String, LockedMod> =
+        lock.mods.iter().map(|m| (m.key(), m.clone())).collect();
 
     // 1. JSON mode
     if json {
@@ -44,10 +41,7 @@ pub async fn run(invert: bool, depth: Option<usize>, no_dedupe: bool, json: bool
         let mut reverse_adj: HashMap<String, Vec<String>> = HashMap::new();
         for m in &lock.mods {
             for dep in &m.dependencies {
-                reverse_adj
-                    .entry(dep.clone())
-                    .or_default()
-                    .push(m.slug.clone());
+                reverse_adj.entry(dep.clone()).or_default().push(m.key());
             }
         }
 
@@ -81,19 +75,11 @@ pub async fn run(invert: bool, depth: Option<usize>, no_dedupe: bool, json: bool
         for m in &lock.mods {
             let mut deps = m.dependencies.clone();
             deps.sort();
-            adj.insert(m.slug.clone(), deps);
+            adj.insert(m.key(), deps);
         }
 
         // Roots for forward tree: directly declared dependencies
-        let mut roots: Vec<String> = lock
-            .mods
-            .iter()
-            .filter(|m| m.declared || inst.dependencies.contains_key(&m.slug))
-            .map(|m| m.slug.clone())
-            .collect();
-        roots.sort();
-        roots.dedup();
-
+        let roots = declared_roots(&inst, &lock);
         let total_roots = roots.len();
         let ctx = PrintContext {
             adj: &adj,
@@ -117,6 +103,23 @@ pub async fn run(invert: bool, depth: Option<usize>, no_dedupe: bool, json: bool
     }
 
     Ok(())
+}
+
+fn declared_roots(inst: &Instance, lock: &Lock) -> Vec<String> {
+    let declared = inst
+        .dependencies
+        .keys()
+        .map(|k| crate::mc::source::canonical(k))
+        .collect::<HashSet<_>>();
+    let mut roots = lock
+        .mods
+        .iter()
+        .filter(|m| m.declared || m.keys().iter().any(|key| declared.contains(key)))
+        .map(LockedMod::key)
+        .collect::<Vec<_>>();
+    roots.sort();
+    roots.dedup();
+    roots
 }
 
 struct PrintContext<'a> {
@@ -189,9 +192,9 @@ fn format_node_label(slug: &str, m: Option<&LockedMod>) -> String {
         return format!("{slug} (local file)");
     }
     if !m.name.is_empty() {
-        format!("{} ({})", m.name, m.slug)
+        format!("{} ({})", m.name, m.key())
     } else {
-        m.slug.clone()
+        m.key()
     }
 }
 
@@ -200,7 +203,7 @@ async fn hydrate_dependencies_if_needed(lock: &mut Lock) {
     let needs_hydrate = lock
         .mods
         .iter()
-        .any(|m| m.dependencies.is_empty() && !m.version_id.is_empty());
+        .any(|m| !m.is_curseforge() && m.dependencies.is_empty() && !m.version_id.is_empty());
 
     if !needs_hydrate {
         return;
@@ -211,12 +214,12 @@ async fn hydrate_dependencies_if_needed(lock: &mut Lock) {
 
     let mut project_to_slug = HashMap::new();
     for m in &lock.mods {
-        project_to_slug.insert(m.project_id.clone(), m.slug.clone());
-        project_to_slug.insert(m.slug.clone(), m.slug.clone());
+        project_to_slug.insert(m.project_id.clone(), m.key());
+        project_to_slug.insert(m.key(), m.key());
     }
 
     for m in &mut lock.mods {
-        if !m.dependencies.is_empty() || m.version_id.is_empty() {
+        if m.is_curseforge() || !m.dependencies.is_empty() || m.version_id.is_empty() {
             continue;
         }
         let url = format!("https://api.modrinth.com/v2/version/{}", m.version_id);
@@ -251,12 +254,12 @@ fn build_json_tree(
     if invert {
         for m in &lock.mods {
             for dep in &m.dependencies {
-                adj.entry(dep.clone()).or_default().push(m.slug.clone());
+                adj.entry(dep.clone()).or_default().push(m.key());
             }
         }
     } else {
         for m in &lock.mods {
-            adj.insert(m.slug.clone(), m.dependencies.clone());
+            adj.insert(m.key(), m.dependencies.clone());
         }
     }
 
@@ -265,15 +268,7 @@ fn build_json_tree(
         r.sort();
         r
     } else {
-        let mut r: Vec<String> = lock
-            .mods
-            .iter()
-            .filter(|m| m.declared || inst.dependencies.contains_key(&m.slug))
-            .map(|m| m.slug.clone())
-            .collect();
-        r.sort();
-        r.dedup();
-        r
+        declared_roots(inst, lock)
     };
 
     // Cycles are possible in a lockfile (two mods declaring each other): without a visited

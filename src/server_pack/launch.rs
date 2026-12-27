@@ -4,10 +4,47 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::models::{LoaderType, ServerContext};
-use super::ops::installer::forge_args_file;
+use super::ops::installer::{
+    forge_args_file, legacy_forge_jar, validate_loader_version, validate_version,
+};
 use super::utils::{safe_destination, validate_relative_path};
 
 pub const FILE: &str = ".mcvx-launch.toml";
+
+/// Only the server installer and operator own the launch files. The same
+/// restriction applies to stale paths scheduled for deletion during sync.
+/// Check the whole runtime tree because Forge arguments and Quilt classpaths
+/// refer to further files inside libraries/.
+pub(crate) fn validate_mod_path(path: &Path) -> Result<()> {
+    let first = path
+        .iter()
+        .next()
+        .and_then(|part| part.to_str())
+        .context("Invalid server mod path")?
+        .to_ascii_lowercase();
+    if first == "eula.txt" {
+        bail!("A mod lock cannot manage eula.txt; only the server operator can accept the EULA");
+    }
+    if matches!(
+        first.as_str(),
+        "server.jar"
+            | "quilt-server-launch.jar"
+            | "user_jvm_args.txt"
+            | "libraries"
+            | "run.sh"
+            | "run.bat"
+            | "start.sh"
+            | "start.bat"
+    ) || ((first.starts_with("forge-") || first.starts_with("minecraft_server."))
+        && first.ends_with(".jar"))
+    {
+        bail!(
+            "A mod lock cannot manage server startup files: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -43,6 +80,17 @@ pub fn loader_name(loader: &LoaderType) -> &'static str {
         LoaderType::Quilt => "quilt",
         LoaderType::NeoForge => "neoforge",
     }
+}
+
+pub(crate) fn loader_type(loader: &str) -> Result<LoaderType> {
+    Ok(match loader {
+        "none" => LoaderType::Vanilla,
+        "fabric" => LoaderType::Fabric,
+        "forge" => LoaderType::Forge,
+        "quilt" => LoaderType::Quilt,
+        "neoforge" => LoaderType::NeoForge,
+        _ => bail!("Unknown server loader {loader}"),
+    })
 }
 
 impl ServerLaunch {
@@ -111,6 +159,35 @@ impl ServerLaunch {
         }
         super::verify_java_path(&self.java).map_err(anyhow::Error::msg)?;
         super::verify_memory_format(&self.memory).map_err(anyhow::Error::msg)?;
+        validate_version(&self.minecraft)?;
+        if crate::mc::version::is_selector(&self.minecraft) {
+            bail!("Server launch requires an exact Minecraft version");
+        }
+        let context = ServerContext {
+            minecraft_version: self.minecraft.clone(),
+            loader_type: loader_type(&self.loader)?,
+            loader_version: self.loader_version.clone(),
+            override_dirs: Vec::new(),
+        };
+        if context.loader_type == LoaderType::Vanilla {
+            if !self.loader_version.is_empty() {
+                bail!("Vanilla servers do not use a loader version");
+            }
+        } else {
+            validate_loader_version(&self.loader_version)?;
+        }
+        // A leftover file can exist even when it belongs to a different loader.
+        let artifact = match context.loader_type {
+            LoaderType::Vanilla | LoaderType::Fabric => "server.jar".to_owned(),
+            LoaderType::Quilt => "quilt-server-launch.jar".to_owned(),
+            LoaderType::Forge if matches!(self.target, LaunchTarget::Jar { .. }) => {
+                legacy_forge_jar(&context)
+            }
+            LoaderType::Forge | LoaderType::NeoForge => "run.sh".to_owned(),
+        };
+        if self.target != Self::installed(&context, &artifact, &self.java, &self.memory).target {
+            bail!("Server launch target does not match the installed loader");
+        }
         match &self.target {
             LaunchTarget::Jar { path } => {
                 regular_installation_file(root, path)?;

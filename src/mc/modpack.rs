@@ -18,6 +18,9 @@ use crate::server_pack::utils::{safe_destination, validate_relative_path};
 
 mod upgrade;
 pub use upgrade::upgrade_zip;
+pub(crate) use upgrade::{
+    Operation, commit_transaction, export_overrides, owns_pack_path, require_no_pending_upgrade,
+};
 
 const MODRINTH_API: &str = "https://api.modrinth.com/v2";
 
@@ -35,6 +38,8 @@ pub(crate) struct PackPlan {
     version: String,
     source: &'static str,
     overrides: BTreeSet<PathBuf>,
+    /// Which target-specific layer supplied the final bytes at a path.
+    override_sides: HashMap<PathBuf, SideType>,
 }
 
 /// A pack pins concrete versions and artifacts. Neither target runs the dependency
@@ -67,8 +72,12 @@ async fn build_plan(
     } else {
         HashMap::new()
     };
-    let overrides = inspect_overrides(path, &manifest.context.override_dirs)?;
-    select_plan(manifest, target, sides, overrides)
+    let (overrides, override_sides) = inspect_overrides(path, &manifest.context.override_dirs)?;
+    let mut plan = select_plan(manifest, target, sides, overrides)?;
+    if plan.source == "modrinth" {
+        plan.override_sides = override_sides;
+    }
+    Ok(plan)
 }
 
 fn select_plan(
@@ -164,6 +173,7 @@ fn select_plan(
         version: manifest.version,
         source: manifest.source,
         overrides,
+        override_sides: HashMap::new(),
     })
 }
 
@@ -270,9 +280,13 @@ async fn resolve_mrpack_sides(dl: &Downloader, entries: &[PackEntry]) -> HashMap
 
 /// Inspect precisely the override layers used by both install targets; paths are
 /// validated before any artifacts can be downloaded or an installer executed.
-fn inspect_overrides(path: &Path, roots: &[String]) -> Result<BTreeSet<PathBuf>> {
+fn inspect_overrides(
+    path: &Path,
+    roots: &[String],
+) -> Result<(BTreeSet<PathBuf>, HashMap<PathBuf, SideType>)> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
     let mut paths = BTreeSet::new();
+    let mut sides = HashMap::new();
     for root in roots {
         validate_relative_path(root)?;
         let prefix = format!("{root}/");
@@ -298,10 +312,21 @@ fn inspect_overrides(path: &Path, roots: &[String]) -> Result<BTreeSet<PathBuf>>
             if !seen.insert(relative.to_string_lossy().to_lowercase()) {
                 bail!("Conflicting override path: {}", entry.name());
             }
+            match root.as_str() {
+                "client-overrides" => {
+                    sides.insert(relative.clone(), SideType::Client);
+                }
+                "server-overrides" => {
+                    sides.insert(relative.clone(), SideType::Server);
+                }
+                _ => {
+                    sides.remove(&relative);
+                }
+            }
             paths.insert(relative);
         }
     }
-    Ok(paths)
+    Ok((paths, sides))
 }
 
 fn relative_path(entry: &PackEntry) -> Result<&Path> {
@@ -522,6 +547,18 @@ impl PackPlan {
                 server_env: None,
             });
         }
+        // A side-specific override can shadow an indexed or a shared file.
+        // Never export the installed bytes as a shared override in that case.
+        for item in &mut lock.mods {
+            if let Some(side) = self.override_sides.get(&item.relative_path()?) {
+                item.side = side_name(side).into();
+                match side {
+                    SideType::Client => item.server_env = Some("unsupported".into()),
+                    SideType::Server => item.client_env = Some("unsupported".into()),
+                    SideType::Both => {}
+                }
+            }
+        }
         Ok((inst, lock))
     }
 
@@ -554,7 +591,6 @@ impl PackPlan {
             let _ = std::fs::remove_file(instance_file(dir));
             return Err(error.into());
         }
-        crate::core::registry::track_instance(dir);
         Ok(())
     }
 }
@@ -598,7 +634,7 @@ mod tests {
                 manifest.context.override_dirs =
                     vec!["overrides".into(), "client-overrides".into()];
             }
-            let overrides = inspect_overrides(&pack, &manifest.context.override_dirs).unwrap();
+            let (overrides, _) = inspect_overrides(&pack, &manifest.context.override_dirs).unwrap();
             assert_eq!(overrides.len(), 1); // target-specific override may replace shared
             let mut sides = HashMap::new();
             sides.insert("CLIENT".into(), SideType::Both); // cannot undo explicit unsupported

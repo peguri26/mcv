@@ -236,6 +236,14 @@ pub fn artifact_path(lib: &Library) -> String {
     maven_path(&lib.name)
 }
 
+pub(crate) fn matches_series(id: &str, prefix: &str) -> bool {
+    !prefix.is_empty()
+        && (id == prefix
+            || id
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.')))
+}
+
 /// 解析版本参数（精确 / latest-release / latest-snapshot / 范围如 26.x），可选类型过滤
 pub fn resolve_version<'a>(
     manifest: &'a VersionManifest,
@@ -258,7 +266,9 @@ pub fn resolve_version<'a>(
             manifest
                 .versions
                 .iter()
-                .filter(|v| v.id.starts_with(prefix) && matches_type(v))
+                .filter(|v| {
+                    matches_series(&v.id, prefix) && v.kind == type_filter.unwrap_or("release")
+                })
                 .max_by(|a, b| a.release_time.cmp(&b.release_time))
         }
         _ => find(arg),
@@ -283,6 +293,42 @@ pub fn classifier_path(rel_coord: &str, classifier: &str) -> String {
 #[cfg(test)]
 mod coord_tests {
     use super::*;
+
+    #[test]
+    fn series_has_a_component_boundary_and_defaults_to_releases() {
+        let manifest = VersionManifest {
+            latest: Latest {
+                release: "1.20".into(),
+                snapshot: "1.2.4-rc1".into(),
+            },
+            versions: [
+                ("1.2.3", "release", "01"),
+                ("1.2.4-rc1", "snapshot", "02"),
+                ("1.20", "release", "03"),
+            ]
+            .into_iter()
+            .map(|(id, kind, date)| ManifestVersion {
+                id: id.into(),
+                kind: kind.into(),
+                url: String::new(),
+                sha1: String::new(),
+                time: String::new(),
+                release_time: date.into(),
+            })
+            .collect(),
+        };
+        assert_eq!(
+            resolve_version(&manifest, "1.2.x", None).unwrap().id,
+            "1.2.3"
+        );
+        assert_eq!(
+            resolve_version(&manifest, "1.2.x", Some("snapshot"))
+                .unwrap()
+                .id,
+            "1.2.4-rc1"
+        );
+        assert!(resolve_version(&manifest, "1.21.x", None).is_err());
+    }
 
     #[test]
     fn coord_to_path_handles_classifier_and_extension() {

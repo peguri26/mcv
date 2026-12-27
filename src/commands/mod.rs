@@ -142,7 +142,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             } => system::cache::prune(dry_run, older_than).await,
         },
         Command::Config { command } => match command {
-            ConfigCommand::Get { key } => system::config::get(&key).await,
+            ConfigCommand::Get { key } => system::config::get(&key, cli.json).await,
             ConfigCommand::Set { key, value } => system::config::set(&key, &value).await,
             ConfigCommand::List => system::config::list(cli.json).await,
         },

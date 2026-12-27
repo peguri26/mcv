@@ -39,7 +39,9 @@ mcv install 1.20.1 --loader quilt --loader-version 0.28.1 --assets
 
 客户端运行时安装支持原版、Fabric、Forge、Quilt 和 NeoForge 的兼容版本。在 mcv 自有应用获得 Minecraft 认证接口授权并完成正版资格验证流程前，账号登录和客户端游戏启动（包括离线模式）暂不可用。程序不内置其他应用的 Client ID；填写 `microsoft-client-id` 或修改本地账号记录并不等于获得授权。
 
-从明确指定的新整合包文件升级原有实例：
+使用 `mcv add ./local.jar --no-fetch` 可在本地添加 JAR，跳过注册源查询。目标文件存在且内容不同时会停止操作。删除时可用相对实例目录的完整路径，或 `cf:jei` 等能唯一定位项目的名称。用 `mcv lock --check` 和 `mcv verify` 检查声明和文件。
+
+升级现有实例时，先检查指定的新整合包是否与本地文件冲突。
 
 ```sh
 mcv update --target modpack --from updated.mrpack --check
@@ -59,7 +61,7 @@ cd my-server
 mcvx run
 ```
 
-安装时可以通过 `--accept-eula` 明确接受 EULA。安装还会生成 `start.sh` 和 `start.bat`，其启动目标与 `mcvx run` 一致。
+`mcvx install` 只接受新目录或空目录，整合包和运行环境准备完成后才写入正式文件。安装时可以通过 `--accept-eula` 明确接受 EULA。安装还会生成 `start.sh` 和 `start.bat`，其启动目标与 `mcvx run` 一致。
 
 没有整合包时，在空目录中初始化一台服务器：
 
@@ -76,6 +78,8 @@ mcvx init --mc 1.21.1 --loader none
 | `mcvx run` | 在前台启动服务器 |
 | `mcvx export` | 导出锁文件、配置和本地模组，用于部署 |
 | `mcvx deploy` | 通过 SSH/SCP 部署配置包 |
+
+`mcvx run` 启动前核对实例声明、锁文件、启动记录及必需文件。默认无界面运行，`--nogui=false` 可启用图形界面，多个 JVM 参数可分别用 `--jvm-args -Dname=value` 传入。导出和部署会排除客户端专用文件，必需的本地文件缺失或校验失败时会停止操作。
 
 通过 `mcvx --help` 和 `mcvx install --help` 查看所有选项。安装过程保留整合包指定的文件路径，校验已有哈希，过滤不支持服务端的条目，并按顺序应用通用和服务端覆盖文件。
 

@@ -9,6 +9,9 @@ use crate::net::download::Downloader;
 /// Verify file integrity against mcv.lock
 pub async fn run(fix: bool) -> Result<()> {
     let dir = std::env::current_dir()?;
+    let _guard = fix
+        .then(|| crate::server_pack::utils::OutputLock::acquire(&dir))
+        .transpose()?;
     let _ = Instance::load(&dir)?;
     let lock = Lock::load(&dir)?;
     let cfg = Config::load()?;
@@ -36,7 +39,7 @@ pub async fn run(fix: bool) -> Result<()> {
     }
     if !plan.unrepairable.is_empty() {
         crate::util::warn(format!(
-            "{} local files are missing and cannot be repaired (no download URL):",
+            "{} files missing or corrupt cannot be repaired (no authorized download):",
             plan.unrepairable.len()
         ));
         for name in &plan.unrepairable {

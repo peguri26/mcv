@@ -4,7 +4,9 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::core::instance::Instance;
-use crate::server_pack::utils::{check_output_root, checked_destination, validate_relative_path};
+use crate::server_pack::utils::{
+    check_output_root, checked_destination, resolve_directory, validate_relative_path,
+};
 
 const SOURCE_FILES: [&str; 3] = ["mcv.toml", "mcv.lock", "options.txt"];
 const SOURCE_DIRS: [&str; 2] = ["saves", "config"];
@@ -221,38 +223,6 @@ impl BackupPlan {
             _ => bail!("Backup destination must be a regular file"),
         }
     }
-}
-
-/// Resolve existing directories (including benign /tmp aliases on macOS) and
-/// normalize not-yet-created descendants without creating anything.
-fn resolve_directory(path: &Path) -> Result<PathBuf> {
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::Prefix(_) | Component::RootDir => out.push(part.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(name) => {
-                out.push(name);
-                match fs::symlink_metadata(&out) {
-                    Ok(_) => {
-                        out = fs::canonicalize(&out)?;
-                        check_output_root(&out)?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn check_source_directory(root: &Path, relative: &Path) -> Result<()> {

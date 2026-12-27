@@ -218,28 +218,53 @@ impl RegistryIndex {
     /// Which project answers a module id, and whether comparing against that project's version is
     /// meaningful at all.
     ///
-    /// The bytes we own are authoritative — a jar that provides an id knows its own project — and
-    /// the registry is the fallback, by slug, for ids we have never met in a jar.
-    fn provider_of(&self, id: &str) -> Option<Provider> {
-        for found in self.installed.values() {
-            if let Some(entry) = found.facts.provider(id) {
-                return Some(Provider {
-                    project: match found.project.is_empty() {
-                        true => found.slug.clone(),
-                        false => found.project.clone(),
-                    },
-                    // A project's version is the module's version only when the module *is* the
-                    // jar's own top-level mod, not one it bundles (Fabric API's modules).
-                    own_id: !entry.bundled && entry.id == id,
-                });
-            }
-        }
-        self.projects
+    /// Prefer providers from the declaring project's registry. Within that registry, use
+    /// what the bytes provide before falling back to matching a project's slug.
+    fn provider_of(&self, id: &str, registry: SourceId) -> Option<Provider> {
+        // A module id has no registry prefix. Resolve identical slugs deterministically
+        // in the declaring project's registry before considering another source.
+        let installed = self
+            .installed
             .values()
-            .find(|entry| entry.slug == id)
-            .map(|entry| Provider {
-                project: entry.project_id.clone(),
-                own_id: true,
+            .filter_map(|found| {
+                let entry = found.facts.provider(id)?;
+                let project = if found.project.is_empty() {
+                    &found.slug
+                } else {
+                    &found.project
+                };
+                Some((project, !entry.bundled && entry.id == id))
+            })
+            .min_by_key(|(project, own_id)| {
+                (
+                    source::parse_project(project).0 != registry,
+                    !own_id,
+                    *project,
+                )
+            });
+        let installed = installed.map(|(project, own_id)| Provider {
+            project: project.clone(),
+            own_id,
+        });
+        if installed
+            .as_ref()
+            .is_some_and(|p| source::parse_project(&p.project).0 == registry)
+        {
+            return installed;
+        }
+        let by_slug = |entry: &CachedProject| Provider {
+            project: entry.project_id.clone(),
+            own_id: true,
+        };
+        self.projects
+            .get(&canonical_key(registry, id))
+            .map(by_slug)
+            .or(installed)
+            .or_else(|| {
+                self.projects
+                    .values()
+                    .find(|entry| entry.slug == id)
+                    .map(by_slug)
             })
     }
 }
@@ -252,21 +277,21 @@ struct Provider {
 }
 
 impl CandidateIndex for RegistryIndex {
-    fn lookup(&self, project: &str) -> Known {
+    fn canonical(&self, project: &str) -> String {
         // Normalise first: `mr:sodium`, `modrinth:sodium` and `sodium` are one key, and an input
         // that is not normalised here would miss the alias map entirely and look unindexed.
         let wanted = source::canonical(project);
-        let key = self
-            .aliases
-            .get(&wanted)
-            .map(String::as_str)
-            .unwrap_or(&wanted);
-        match self.projects.get(key) {
+        self.aliases.get(&wanted).cloned().unwrap_or(wanted)
+    }
+
+    fn lookup(&self, project: &str) -> Known {
+        let key = self.canonical(project);
+        match self.projects.get(&key) {
             Some(entry) => Known::Project {
                 // The *map* key, not the display slug: the solver dedupes on this, and two
                 // registries can both publish a `jei`. Bare `jei` would make the second one look
                 // like a project it had already handled.
-                canonical: key.to_string(),
+                canonical: key,
                 candidates: entry.candidates(),
             },
             None => Known::Unindexed,
@@ -279,7 +304,8 @@ impl CandidateIndex for RegistryIndex {
     /// content-addressed fact cache: a candidate whose bytes we have read before is still known,
     /// even after the lock moved on to another version. Without that, the resolver can ping-pong
     /// between two versions it has already judged — one of them known only by cache.
-    fn jar_edges(&self, sha1: &str) -> Vec<Edge> {
+    fn jar_edges(&self, sha1: &str, owner: &str) -> Vec<Edge> {
+        let registry = source::parse_project(owner).0;
         let owned = self.installed.get(sha1).map(|artifact| &artifact.facts);
         let facts = match owned {
             Some(facts) => Some(facts.clone()),
@@ -295,10 +321,10 @@ impl CandidateIndex for RegistryIndex {
                 if jarfacts::is_platform_id(&dep.id) {
                     continue;
                 }
-                let provider = self.provider_of(&dep.id);
+                let provider = self.provider_of(&dep.id, registry);
                 let project = match &provider {
                     Some(found) => found.project.clone(),
-                    None => dep.id.clone(),
+                    None => source::qualify(registry, &dep.id),
                 };
                 // A range can only be judged against the version of the module that declares it.
                 // When the provider is a bundle or a mere `provides` shim, the two numbers are
@@ -1243,6 +1269,33 @@ mod tests {
                 Known::Unindexed => panic!("{key} must resolve"),
             }
         }
+
+        let mut consumer = JarFacts::default();
+        consumer.mods.push(mod_entry(
+            "consumer",
+            false,
+            vec![dep("jei", DepKind::Required, None)],
+        ));
+        index.insert_installed(InstalledArtifact {
+            sha1: "shared".into(),
+            project: "consumer".into(),
+            slug: "consumer".into(),
+            facts: consumer,
+        });
+        for installed in [None, Some("mrjei-id"), Some("cf:238222")] {
+            if let Some(id) = installed {
+                let mut facts = JarFacts::default();
+                facts.mods.push(mod_entry("jei", false, Vec::new()));
+                index.insert_installed(InstalledArtifact {
+                    sha1: id.into(),
+                    project: id.into(),
+                    slug: "jei".into(),
+                    facts,
+                });
+            }
+            assert_eq!(index.jar_edges("shared", "cf:123")[0].project, "cf:238222");
+            assert_eq!(index.jar_edges("shared", "mrid")[0].project, "mrjei-id");
+        }
     }
 
     #[test]
@@ -1276,7 +1329,7 @@ mod tests {
             facts,
         });
 
-        let edges = index.jar_edges("abc");
+        let edges = index.jar_edges("abc", "AANobbMI");
 
         assert_eq!(edges.len(), 3, "{edges:?}");
         assert!(edges.iter().all(|e| e.provenance == Provenance::Jar));
@@ -1327,7 +1380,7 @@ mod tests {
             vec![version("0.6", "release", "")],
         ));
 
-        let edges = index.jar_edges(&sha1);
+        let edges = index.jar_edges(&sha1, "AANobbMI");
 
         assert_eq!(
             edges.len(),
@@ -1368,7 +1421,7 @@ mod tests {
             facts: consumer,
         });
 
-        let edges = index.jar_edges("consumer");
+        let edges = index.jar_edges("consumer", "YL57xq9U");
 
         assert_eq!(
             edges[0].project, "AANobbMI",
