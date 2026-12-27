@@ -85,7 +85,7 @@ Options:
 - `--loader`: Override loader filter (defaults to current instance `loader`).
 - `--mc`: Override Minecraft version filter (defaults to current instance `minecraft`).
 - `--plain`: Output results as plain text list instead of launching TUI.
-- `--json`: Print raw search results as JSON.
+- `--json` prints only the search results on stdout. Marked projects remain in the preview when you change the query.
 
 The TUI shows the result list on the left, the highlighted mod's details on the top right, and a
 live dependency tree on the bottom right. The tree follows the highlighted mod; once mods are
@@ -121,22 +121,20 @@ mcv search "" --loader fabric --mc 1.21.1
 Add mod, resource pack, shader pack, or local jar file to instance.
 
 ```bash
-mcv add <slug|local_path|url> [--type <mod|resourcepack|shader>] [--no-deps] [--no-save]
+mcv add <slug|local_path> [--type <mod|resourcepack|shader>] [--no-deps] [--no-save] [--no-fetch]
 ```
 
 - `<slug>`: Modrinth project slug (e.g. `sodium`). A project key from another registry carries its prefix (`cf:238222`); in `mcv.toml` such a key needs quoting (`"cf:jei" = "*"`), because TOML bare keys cannot hold a colon.
-- `<local_path>`: Local `.jar` file path, copied to `mods/` and recorded into `mcv.lock`. These bytes are looked up against the registry index, so a jar downloaded by hand is *identified* rather than left as an opaque file:
-  - identified ("hand.jar is sodium mc1.21.1-0.6.13-fabric (modrinth)") — the project enters the dependency graph, its dependencies are resolved, and the version you handed over is the one the lock keeps, under its own file name so nothing is re-downloaded;
-  - not published ("not published on Modrinth; recorded as a local file") — the lock entry is the only record of the file, and `doctor` will say it declares nothing it can check;
-  - not looked up at all with `--no-fetch`;
-  - a file whose bytes are already installed is reported as already installed and the copy is withdrawn, because two jars holding one mod id is what a loader complains about at startup.
+- A local JAR is installed under its own filename. A conflicting destination stops the operation before replacement. If identical bytes are already installed, they are reused.
+- If registry lookup identifies the local JAR, its exact version enters the dependency graph. A lookup failure or no match leaves it recorded as a local file.
+- `--no-fetch` skips both registry and Minecraft version lookups for a local file. An unresolved Minecraft selector still needs `mcv lock` before `sync --locked`. For a registry project this option skips downloading candidate JARs for analysis.
 - `--type`: Target type: `mod` (default), `resourcepack`, `shader`.
-- `--no-deps`: Skip recursive resolution of required dependencies.
+- `--no-deps` skips recursive resolution for the addition and preserves dependencies of existing declarations.
 - `--no-save`: Download and lock only without writing to `mcv.toml [dependencies]`.
 
-Behavior:
+For registry projects the command follows these steps.
 
-1. Queries Modrinth v2 API with loader and MC version filtering.
+1. Queries the selected registry for the loader and Minecraft version.
 2. Matches target version range, selecting primary artifact.
 3. Recursively resolves `required` dependencies with project ID deduplication.
 4. Concurrently downloads files with SHA-1 verification.
@@ -184,14 +182,13 @@ CurseForge does not publish a conventional version number for every file, so req
 Remove a mod from the instance.
 
 ```bash
-mcv remove <slug|filename>
+mcv remove <project|filename|relative-path>
 ```
 
 Behavior:
 
-- Deletes the file from disk (`mods/`, `resourcepacks/`, `shaderpacks/`).
-- Removes the entry from `mcv.toml` `[dependencies]`.
-- Updates `mcv.lock`.
+- Use a Modrinth slug or ID, a qualified key such as `cf:jei` or `cf:238222`, a unique filename, or an exact path such as `mods/nested/example.jar`.
+- Ambiguous matches and files required by retained projects are refused. The command removes the chosen file and newly orphaned dependencies together with the corresponding declaration and lock changes.
 
 ---
 
@@ -200,7 +197,7 @@ Behavior:
 Resolve dependencies for the instance target and generate or refresh `mcv.lock`.
 
 ```bash
-mcv lock [--check] [--upgrade] [--upgrade-package <slug>] [--prerelease <if-necessary|allow|disallow>] [--exclude-newer <YYYY-MM-DD>] [--force]
+mcv lock [--check] [--upgrade] [--upgrade-package <slug>] [--prerelease <if-necessary|allow|disallow>] [--exclude-newer <YYYY-MM-DD>] [--force] [--no-fetch]
 ```
 
 Behavior:
@@ -214,7 +211,9 @@ Behavior:
 - `--force`: write the resolvable subset even when blockers remain. Without it, blockers are reported as a `Because …` derivation and `mcv.lock` is left untouched.
 - Entries nothing declares (local files, `--no-save` adds, modpack installs) are carried over, and files the new lock supersedes are recorded so `mcv sync` removes them.
 - For versions whose jar is already on disk, the resolution also reads what those bytes declare: the registry's version-less "requires" becomes the range the mod actually asks for, and dependencies the registry was never told about are followed. A dependency the jar declares on a module bundled inside another jar is checked by presence, because its version and the bundle's version are unrelated numbers.
-- When a set of choices has blockers, it backtracks: the mod that *declared* the unsatisfied requirement is moved to its next-best candidate, up to four times per run, and the skipped versions are reported ("did not use sodium 0.8.13: sodium declares incompatibility with iris <1.8.13"). Because a version nobody has read is now read when the resolution depends on it (`lock` fetches that jar — up to **12 jars / 64 MB per run** — to a SHA-1-addressed blob cache, parses it, and solves again), one `lock` settles on a set that works instead of needing a `sync` in between to discover a conflict; `sync` then installs those very bytes rather than fetching them again. `--no-fetch` turns the reading off and resolves from cached facts alone, and a warning names every selected version whose metadata was never read, because what those versions declare about each other is unknown. Facts and jars are both caches (`~/.mcv/jarfacts/`, `~/.mcv/cache/jars/`): deleting them costs time, never correctness.
+- Required version ranges constrain candidate selection for direct and transitive dependencies. For shared dependencies the resolver tries alternative parent versions within a five-attempt limit. A failed search within that budget does not prove every combination impossible.
+- The resolver can fetch up to 12 candidate JARs or 64 MB per run. `--no-fetch` uses cached facts without fetching candidate JARs. A warning identifies versions whose metadata remains unknown. Files are checked against the locked SHA-1 before their contents are associated with cached facts.
+- For `latest-release`, `latest-snapshot` and series such as `1.21.x`, `[solve].minecraft_spec` records the selector and `[minecraft].id` holds its concrete result. A matching selector reuses that result. Run `mcv lock` after changing a selector or upgrading an older selector lock without this field. Series match full version components and default to releases.
 
 ---
 
@@ -228,10 +227,10 @@ mcv pin <mc> [--loader <none|fabric|forge|quilt|neoforge>] [--lock] [--dry-run] 
 
 Behavior:
 
-- Writes `mcv.toml` only, canonicalising `latest-release` / `26.x` against the version manifest. Backs up `mcv.toml` and `mcv.lock` to `.bak`.
-- `--lock`: additionally runs `mcv lock` (like `uv add`, which edits and resolves in one step).
+- A changed target is written to `mcv.toml` with backups of existing metadata in `.bak` files. Selectors are resolved against the version manifest. Pinning the same concrete version and loader preserves the exact loader build and existing backups.
+- With `--lock`, resolution must succeed before either file is published.
 - `--dry-run`: solves against the new target and prints the report — who moves, who cannot follow, why, and what to remove — writing nothing. Exits non-zero when blockers exist.
-- Without `--lock`, `mcv.lock` is left out of date on purpose; `mcv lock --check` reports it.
+- A changed declaration without `--lock` may leave the lock out of date. Use `mcv lock --check` to check consistency.
 
 ---
 
@@ -247,6 +246,7 @@ Options:
 
 - `--dry-run`: list what would be downloaded and deleted, touching nothing.
 - `--locked`: refuse to run when `mcv.lock` no longer matches `mcv.toml` (offline check).
+- A missing or damaged file without a repair source, a failed removal or an unfinished transaction stops synchronization. A failed removal leaves the pending paths in the lock for retry.
 
 ---
 
@@ -348,7 +348,7 @@ mcv java list [--json]
 
 ## mcv list
 
-Inspect cached versions and local instances.
+Inspect cached versions and local instances. The combined JSON output includes the same `instances` array as `mcv list instances --json`.
 
 ```bash
 mcv list [--json]
@@ -366,7 +366,7 @@ Verify file integrity against `mcv.lock`.
 mcv verify [--fix]
 ```
 
-- Checks SHA-1 hashes of every file recorded in the lock, including local files (which carry no hash and are only checked for existence).
+- Checks each recorded SHA-1, including local JARs. Legacy entries without a checksum are checked for existence.
 - `--fix`: Re-downloads corrupted or missing files.
 - Exits non-zero when anything fails verification, so it can gate CI. Local files that cannot be repaired always fail.
 
@@ -382,6 +382,7 @@ mcv doctor [--json]
 
 Diagnostic checks:
 
+- Malformed instance or lock files and unreadable or mismatched JARs appear in the issues list and set JSON `ok` to `false`.
 - Java compatibility against version manifest.
 - Account token validity and expiration.
 - **Mod graph**: every jar in `mods/` is read (metadata, and the modules bundled inside it), then checked for missing required dependencies, version ranges the installed version fails (evaluated in the declaring loader's own dialect — fabric-loader predicates or Maven ranges), jars built for another loader, two top-level mods claiming one id, declared `breaks`/`conflicts` that are present, and a client-only jar in a server instance. Findings the metadata cannot decide are reported as "cannot verify", never as a violation.
@@ -421,6 +422,7 @@ Options:
 
 Behavior:
 
+- Both exporters require a matching declaration and lock. They reject destinations overlapping instance inputs and preserve existing archives when verification fails. Imported overrides retain their recorded side.
 - Generates a standard `modrinth.index.json` referencing all installed online mods with exact SHA-1 / SHA-512 hashes and downloads URLs.
 - Gathers configurations (`config/`), options (`options.txt`), and local mods into the `overrides/` folder.
 - Automatically excludes sensitive tokens, logs, `.git/`, and temporary files.
@@ -439,7 +441,8 @@ mcv cache prune [--dry-run] [--older-than <days>]
 
 - `dir`: Print cache root directory.
 - `prune`: Removes installer workspaces and leftover temp files, plus any version or library that no registered instance references and that is older than `--older-than` days (default `7`). Asset objects are never pruned, and when no instance is registered the reference set is unknown, so versions and libraries are left untouched.
-- `--dry-run`: Preview what would be removed and how much space it would free.
+- Referenced loader profiles and their inherited libraries are retained. An unresolved selector prevents version and library pruning.
+- `--dry-run` previews deletions without changing the registry or removing empty directories.
 
 ---
 
@@ -448,7 +451,7 @@ mcv cache prune [--dry-run] [--older-than <days>]
 Manage global configuration (`~/.mcv/config.toml`).
 
 ```bash
-mcv config get <key>
+mcv config get <key> [--json]
 mcv config set <key> <value>
 mcv config list [--json]
 ```
@@ -465,7 +468,7 @@ Supported keys:
 | `concurrency` | Concurrent downloads | 16 |
 | `log-level` | Console level for `mcv run` / `mcvx run`: `off`, `error`, `warn`, `info`, `debug`, `trace` | info |
 
-The legacy `proxy` setting is still readable for configuration compatibility, but it is not used to route around download permissions.
+Proxy settings display only the endpoint or a placeholder. The legacy `proxy` setting is still readable for configuration compatibility, but it is not used to route around download permissions.
 
 ---
 
@@ -478,7 +481,7 @@ mcvx install <pack> [-o <dir>] [-m <memory>] [--java-path <path>] [--accept-eula
 mcvx install --help
 ```
 
-The output defaults to the archive stem. `--parallel`, `--proxy`, `--curseforge-source`, and `--minecraft-source` override shared configuration for this installation. Hash checks are enabled by default. Use `--keep-client` to retain client-side Modrinth entries, and `--filter-client` for optional CurseForge keyword-based matching. The selected files and exact versions are recorded in `mcv.lock`, and the installed loader's executable or argument files are recorded in the server launch description.
+The output defaults to the archive stem and must be new or empty. The installer stages files, runtime, scripts, EULA and metadata together before publication. `--parallel`, `--proxy`, `--curseforge-source`, and `--minecraft-source` override shared configuration for this installation. Hash checks are enabled by default. Use `--keep-client` to retain client-side Modrinth entries, and `--filter-client` for optional CurseForge keyword-based matching. The selected files and exact versions are recorded in `mcv.lock`, and the installed loader's executable or argument files are recorded in the server launch description.
 
 The installer writes `eula=false` unless the caller explicitly passes `--accept-eula`.
 
@@ -494,13 +497,13 @@ For Forge and Quilt, specify an exact loader version unless already recorded in 
 
 ## mcvx run
 
-Launch the installed server. It requires an accepted Minecraft EULA and a valid launch description.
+Launch the installed server. The EULA must be accepted. The checks cover `mcv.toml`, `mcv.lock`, `.mcvx-launch.toml`, the concrete Minecraft version, loader build, declared dependencies and required runtime files. A mod lock cannot replace or delete startup files.
 
 ```sh
-mcvx run [--memory <size>] [--nogui] [--jvm-args <args>] [--log-level <LEVEL>]
+mcvx run [--memory <size>] [--nogui[=false]] [--jvm-args <arg>]... [--log-level <LEVEL>]
 ```
 
-The same launch target is used by the generated startup scripts. Modern Forge and NeoForge use the platform-specific argument file, not a guessed `server.jar`. The recorded memory setting is used unless `--memory` overrides it.
+Headless mode is the default. Use `--nogui=false` for the GUI and repeat `--jvm-args -Ddemo=a` for each JVM option. The generated startup scripts use the same launch target. Modern Forge and NeoForge use the platform-specific argument file, not a guessed `server.jar`. The recorded memory setting is used unless `--memory` overrides it.
 
 ## mcvx export / deploy
 
@@ -509,4 +512,4 @@ mcvx export [-o <path>]
 mcvx deploy <target> [--remote-dir <path>] [--port <ssh-port>] [--identity <key>] [--run] [--agree-eula] [--memory <size>]
 ```
 
-Export creates a lightweight archive of the instance declaration, lock, `config/`, server settings and files with no download URL. Deploy transfers this archive using OpenSSH with SFTP-mode SCP (the client must support `scp -s`, and the server must support SFTP); the remote machine must already have `mcvx` available. This is a configuration bundle, not a full server backup. With `--run`, remote initialization and a detached server launch are attempted. A missing or failed remote runtime produces a nonzero exit. A running process does not guarantee that Minecraft has finished starting; check its server log. The default remote path is `~/mc-server` in the remote user's home. To authorize remote EULA acceptance, pass `--agree-eula` explicitly.
+Both commands exclude client-only payloads. Missing or changed local server files and CurseForge entries without enough information to authorize a fresh download stop the export. Export creates a lightweight archive of the instance declaration, lock, `config/`, server settings and files with no download URL. Deploy transfers this archive using OpenSSH with SFTP-mode SCP (the client must support `scp -s`, and the server must support SFTP); the remote machine must already have `mcvx` available. This is a configuration bundle, not a full server backup. With `--run`, remote initialization and a detached server launch are attempted. A missing or failed remote runtime produces a nonzero exit. A running process does not guarantee that Minecraft has finished starting; check its server log. The default remote path is `~/mc-server` in the remote user's home. To authorize remote EULA acceptance, pass `--agree-eula` explicitly.

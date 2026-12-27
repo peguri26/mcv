@@ -39,6 +39,8 @@ mcv install 1.20.1 --loader quilt --loader-version 0.28.1 --assets
 
 Client runtime preparation supports vanilla, Fabric, Forge, Quilt and NeoForge for compatible loader versions. Minecraft account login and client game launch (including offline mode) are disabled until mcv has its own approved authentication application and a verified entitlement flow. No third-party client ID is embedded. Set `microsoft-client-id` only for an authorized application; entering an ID or editing a local account record does not grant access.
 
+Use `mcv add ./local.jar --no-fetch` to install a local JAR without registry lookup. A conflicting destination stops the operation. To remove one file, use its exact instance-relative path or an unambiguous project key such as `cf:jei`. Check the result with `mcv lock --check` and `mcv verify`.
+
 Upgrade an imported pack by choosing its updated archive explicitly:
 
 ```sh
@@ -50,7 +52,7 @@ The upgrade checks ownership of existing pack files, reports conflicts with user
 
 ## Dedicated servers
 
-Turn a modpack into a ready-to-run server with `mcvx`.
+Use a new or empty output directory for `mcvx install`. The installer stages the pack and runtime before publishing them.
 
 ```sh
 mcvx install my-pack.mrpack --output my-server --memory 4G
@@ -76,6 +78,8 @@ Supported server loaders: vanilla, Fabric, Forge, Quilt and NeoForge. For new Fo
 | `mcvx run` | Launch the recorded runtime in the foreground |
 | `mcvx export` | Archive the lock, configuration and local mods for deployment |
 | `mcvx deploy` | Transfer a lightweight configuration bundle over SSH/SCP |
+
+`mcvx run` checks the declaration, lock, launch description and required files before starting Java. It runs headless by default. Use `--nogui=false` for the GUI and repeat `--jvm-args -Dname=value` for additional JVM options. Export and deployment omit client-only files and stop if required local files are missing or fail their recorded checksums.
 
 Use `mcvx --help` and `mcvx install --help` for all options. The server installer preserves declared file paths, checks available hashes, filters unsupported client-side entries, and applies server overrides after shared overrides.
 

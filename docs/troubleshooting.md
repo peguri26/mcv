@@ -22,7 +22,7 @@ A restricted or missing file, an invalid checksum, or a refused request is not b
 
 Use `mcv config set proxy-url <proxy-url>` or the installer-specific `--proxy` option. Retry with a lower `--parallel` count for unstable connections. If a mirror cannot supply an eligible checksum-pinned artifact, its official source is tried. Set `mcv config set mirror official` (or `mcvx install --minecraft-source official`) to avoid mirrors.
 
-A checksum mismatch means the downloaded bytes do not match the selected artifact. Resolve that mismatch rather than disabling verification. Forge, NeoForge and Quilt installer failures can be investigated using the generated `installer.log`. An installer process exiting successfully does not by itself prove that the required runtime files are present; the installer checks those before marking the output ready.
+A checksum mismatch means the downloaded bytes differ from the selected artifact. Check the source and pinned version before retrying. For Forge, NeoForge and Quilt, check the reported Java executable, installer exit status and required runtime files. The installer does not keep a separate log or a manual retry script after failure.
 
 ## Client authentication
 

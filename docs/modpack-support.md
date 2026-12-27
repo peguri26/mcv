@@ -21,7 +21,7 @@ Client runtime preparation is separate from game login and launch. Client game l
 
 The index declares Minecraft and loader versions, file destination paths, hashes, download URLs and client/server requirements. Shared paths are preserved, including nested paths and non-JAR files. Registry project metadata supplies a side only when the manifest leaves it unspecified. Explicit required, optional and unsupported requirements remain authoritative for a pinned pack. The client excludes server-only files. The server excludes client-only files unless `--keep-client` is supplied.
 
-The selected entries are downloaded with the manifest hashes. Both SHA-1 and SHA-512 are verified when declared. Shared `overrides/` is applied first, followed by `client-overrides/` or `server-overrides/` according to target.
+The selected entries are downloaded with the manifest hashes. Both SHA-1 and SHA-512 are verified when declared. Shared `overrides/` is applied first, followed by `client-overrides/` or `server-overrides/` according to target. New imports record the winning layer for editable overrides in `.mcv-pack-state.toml`. Re-export preserves client-only configuration and local JAR placement. Server bundles omit client-only payloads. Older receipts without this information cannot recover the original layer.
 
 ## CurseForge
 
@@ -55,4 +55,4 @@ mcvx install pack.mrpack --output server
 mcvx install pack.zip --curseforge-source official --filter-client
 ```
 
-The second command requires a user-provided authorized key. Server files include `eula.txt`, startup scripts, lock and instance configuration, and the runtime launch description. Forge, NeoForge and Quilt installers may also emit installer logs and additional loader runtime files.
+The second command requires a user-provided authorized key. Server files include `eula.txt`, startup scripts, lock and instance configuration, and the runtime launch description. Use a new or empty output directory. The loader installer and runtime checks finish before the staged files are published.

@@ -16,13 +16,13 @@
 | `src/server_pack/launch.rs` | Installed server launch description and argument generation |
 | `src/auth.rs`, `src/java.rs`, `src/launch.rs` | Account and Java runtime management, client launch |
 
-The resolver produces a target-driven dependency plan with attributed findings. Synchronization validates the selected artifact paths and checksums, stages downloads before modifying installed files, and records the resulting lockfile. Removing a dependency prunes unreachable transitive entries without deleting unmanaged local files.
+The resolver keeps registry-qualified project identities separate from file paths. It combines required ranges before choosing a dependency and explores alternate parent versions within a bounded search. An instance selector and its concrete Minecraft version are distinct lock inputs. Installed JAR metadata is cached only after checking the bytes against any recorded hash. Synchronization validates the selected artifact paths and checksums, stages downloads before modifying installed files, and records the resulting lockfile. Removing a dependency prunes unreachable transitive entries without deleting unmanaged local files.
 
 ## Shared pack installation
 
 `mc::modpack` reads the input archive and plans the target side. It preserves exact file identities, paths, checksums, loader version and override ordering. It does not invoke the dependency resolver to replace pinned pack versions with newer versions.
 
-Both frontends validate the output and lock it against concurrent installations, download selected files through the shared artifact pipeline, verify them, and apply ordered overrides. The client records an instance and lock. The server additionally installs the loader, writes scripts and saves the launch description. The shared instance/lock are written only after successful file installation. A missing launch description prevents managed server startup.
+Both frontends validate the output and lock it against concurrent installations, download selected files through the shared artifact pipeline, verify them, and apply ordered overrides. The client records an instance and lock. The server additionally installs the loader, writes scripts and saves the launch description. The server conversion requires a new or empty directory. It stages the installation and commits it using the same backup and rollback mechanism as pack upgrades and mod synchronization. An unfinished transaction blocks later writes until recovery. A missing launch description prevents managed server startup.
 
 ## Runtime and loader support
 
