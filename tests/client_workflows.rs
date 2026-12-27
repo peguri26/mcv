@@ -1,0 +1,50 @@
+// Exercise the actual command parser, output streams and files in a private HOME.
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn invoke(root: &Path, dir: &Path, args: &[&str], success: bool) -> String {
+    let result = Command::new(env!("CARGO_BIN_EXE_mcv"))
+        .current_dir(dir)
+        .env("HOME", root)
+        .env_remove("CURSEFORGE_API_KEY")
+        .env_remove("MCV_MICROSOFT_CLIENT_ID")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.success(), success, "{args:?}: {result:?}");
+    String::from_utf8(result.stdout).unwrap()
+}
+
+fn query(root: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(&invoke(root, root, args, true)).unwrap()
+}
+
+#[test]
+fn tree_keeps_equal_slugs_in_different_registries_separate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(
+        root,
+        root,
+        &["init", "--mc", "1.21.1", "--loader", "fabric"],
+        true,
+    );
+    let mut lock = "version=1\n[minecraft]\nid='1.21.1'\nsha1=''\n".to_owned();
+    for (pid, file) in [("alpha", "a.jar"), ("cf:123", "b.jar")] {
+        lock.push_str(&format!("[[mods]]\nslug='same'\nproject_id='{pid}'\nversion_id=''\nfilename='{file}'\npath='mods'\nsha1=''\nurl=''\nname='demo'\nsize=1\ndeclared=true\n"));
+    }
+    fs::write(root.join("mcv.lock"), lock).unwrap();
+    let tree = query(root, &["tree", "--json"]);
+    let deps = tree["dependencies"].as_array().unwrap();
+    assert_eq!(deps.len(), 2);
+    assert!(
+        deps.iter()
+            .any(|item| item["slug"] == "cf:same" && item["filename"] == "b.jar")
+    );
+    assert!(
+        deps.iter()
+            .any(|item| item["slug"] == "same" && item["filename"] == "a.jar")
+    );
+}

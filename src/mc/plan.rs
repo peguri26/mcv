@@ -391,10 +391,11 @@ fn side_findings(mods: &[LockedMod], side: SideFilter) -> Vec<Diagnostic> {
     mods.iter()
         .filter(|m| m.side == "client")
         .map(|m| {
+            let key = m.key();
             let parents: Vec<String> = mods
                 .iter()
-                .filter(|p| p.slug != m.slug && p.dependencies.iter().any(|d| d == &m.slug))
-                .map(|p| p.slug.clone())
+                .filter(|p| p.key() != key && p.dependencies.contains(&key))
+                .map(LockedMod::key)
                 .collect();
             Diagnostic {
                 severity: Severity::Warning,
@@ -403,11 +404,11 @@ fn side_findings(mods: &[LockedMod], side: SideFilter) -> Vec<Diagnostic> {
                 } else {
                     DiagnosticKind::ClientOnlyDependency
                 },
-                project: m.slug.clone(),
+                project: key.clone(),
                 required_by: parents,
                 message: format!(
                     "{} is client-only and will not be installed in a server instance",
-                    m.slug
+                    key
                 ),
                 fix: Some("expected: a dedicated server does not need it".to_string()),
             }
@@ -533,7 +534,7 @@ fn change_line(change: &Change, current: &Lock, mods: &[LockedMod]) -> ReportLin
 fn version_label(mods: &[LockedMod], slug: &str, version_id: &str) -> String {
     let found = mods
         .iter()
-        .find(|m| m.slug == slug && (version_id.is_empty() || m.version_id == version_id));
+        .find(|m| m.key() == slug && (version_id.is_empty() || m.version_id == version_id));
     match found {
         Some(m) if !m.version_number.is_empty() => m.version_number.clone(),
         Some(m) => m.version_id.clone(),

@@ -70,7 +70,7 @@ pub struct LockedMod {
     /// Whether directly declared in mcv.toml [dependencies]
     #[serde(default)]
     pub declared: bool,
-    /// Slugs of direct required dependencies
+    /// Source-qualified keys of direct required dependencies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<String>,
     /// Environment compatibility: "both" | "client" | "server"
@@ -154,18 +154,13 @@ impl LockedMod {
         keys
     }
 
-    /// Does this entry describe `name`, given its slug or its project id?
-    ///
-    /// Matching on the slug alone is not enough: a modpack install records `slug = project_id`
-    /// (`AANobbMI`), so the same mod would look like two projects. Entry-to-entry comparisons want
-    /// this looser match; comparing a *declaration* wants [`LockedMod::key`].
-    pub fn names(&self, name: &str) -> bool {
-        (!self.slug.is_empty() && self.slug == name)
-            || (!self.project_id.is_empty() && self.project_id == name)
-    }
-
     pub fn is_same_project(&self, other: &LockedMod) -> bool {
-        self.names(&other.slug) || (!other.project_id.is_empty() && self.names(&other.project_id))
+        // A local file has no registry identity. Two identically named files
+        // in different directories are distinct artifacts.
+        let project = crate::mc::source::canonical(&self.project_id);
+        !project.is_empty()
+            && project != "cf:unknown"
+            && project == crate::mc::source::canonical(&other.project_id)
     }
 }
 
@@ -519,6 +514,8 @@ mod tests {
         let canonical = entry("sodium", "AANobbMI");
 
         assert!(pack_entry.is_same_project(&canonical));
+        assert!(!entry("jei", "cf:238222").is_same_project(&entry("jei", "mrjei")));
+        assert!(!entry("config.txt", "").is_same_project(&entry("config.txt", "")));
         assert!(!entry("sodium", "AANobbMI").is_same_project(&entry("lithium", "gvQqBUqZ")));
     }
 
@@ -534,12 +531,10 @@ mod tests {
             "same slug, different registry, different project"
         );
 
-        // Entry-to-entry comparison stays tolerant: a modpack's `slug = project_id` entry is the
-        // same project as the one `add` recorded.
-        let cf = entry("jei", "cf:238222");
-        assert!(cf.names("jei"));
-        assert!(cf.names("cf:238222"));
-        assert!(!cf.names("cf:jei"), "only the key carries the registry");
+        let keys = entry("jei", "cf:238222").keys();
+        assert!(keys.contains(&"cf:jei".to_owned()));
+        assert!(keys.contains(&"cf:238222".to_owned()));
+        assert!(!keys.contains(&"jei".to_owned()));
     }
 
     #[test]

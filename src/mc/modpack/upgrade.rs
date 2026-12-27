@@ -160,7 +160,7 @@ fn user_managed(inst: &Instance, entry: &LockedMod) -> bool {
         || inst
             .dependencies
             .keys()
-            .any(|key| entry.keys().contains(key) || entry.names(key))
+            .any(|key| entry.keys().contains(&crate::mc::source::canonical(key)))
 }
 
 fn old_owned(

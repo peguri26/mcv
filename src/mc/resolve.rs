@@ -11,6 +11,7 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::core::lock::{Lock, LockedMod};
+use crate::mc::source;
 
 /// What a resolution is solved for.
 ///
@@ -50,7 +51,10 @@ impl Upgrade {
         match self {
             Upgrade::None => false,
             Upgrade::All => true,
-            Upgrade::Packages(list) => list.iter().any(|p| p == slug || p == project),
+            Upgrade::Packages(list) => list.iter().any(|p| {
+                let key = source::canonical(p);
+                key == slug || key == project
+            }),
         }
     }
 }
@@ -152,6 +156,24 @@ pub struct Candidate {
     pub dependencies: Vec<Edge>,
 }
 
+impl Candidate {
+    fn key(&self) -> String {
+        if self.slug.is_empty() {
+            source::canonical(&self.project)
+        } else {
+            source::qualify(source::parse_project(&self.project).0, &self.slug)
+        }
+    }
+
+    fn matches(&self, project: &str) -> bool {
+        if !project.contains(':') && !self.project.contains(':') {
+            return self.project == project || self.slug == project;
+        }
+        let wanted = source::canonical(project);
+        self.project == wanted || self.key() == wanted
+    }
+}
+
 /// What the index answers for a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Known {
@@ -170,14 +192,22 @@ pub enum Known {
 pub trait CandidateIndex {
     fn lookup(&self, project: &str) -> Known;
 
+    /// Resolve aliases without materializing every version when the index supports it.
+    fn canonical(&self, request: &str) -> String {
+        match self.lookup(request) {
+            Known::Project { canonical, .. } => canonical,
+            Known::Unindexed => source::canonical(request),
+        }
+    }
+
     /// Edges declared by the *bytes* of an artifact we already have, keyed by SHA-1.
     ///
     /// Only downloaded jars can answer this (a candidate is not on disk when it is picked), which
     /// is why these refine a resolution instead of driving it: they replace the registry's coarse
     /// `Any` requirements with the ranges a mod actually declares, and add edges a registry may
     /// never have been told about.
-    fn jar_edges(&self, sha1: &str) -> Vec<Edge> {
-        let _ = sha1;
+    fn jar_edges(&self, sha1: &str, owner: &str) -> Vec<Edge> {
+        let _ = (sha1, owner);
         Vec::new()
     }
 }
@@ -288,7 +318,7 @@ impl Resolution {
 /// and surprising.
 pub const MAX_ATTEMPTS: usize = 5;
 
-/// Versions earlier attempts already ruled out, and why.
+/// Versions earlier attempts ruled out on one branch, and why.
 #[derive(Default, Clone)]
 struct Bans {
     ruled_out: HashSet<(String, String)>,
@@ -302,60 +332,71 @@ impl Bans {
             .contains(&(slug.to_string(), version_id.to_string()))
     }
 
-    fn ban(&mut self, slug: &str, version_id: &str, label: &str, reason: &str) {
-        self.ruled_out
-            .insert((slug.to_string(), version_id.to_string()));
-        self.avoided
-            .push((slug.to_string(), label.to_string(), reason.to_string()));
+    fn excluding(&self, entry: &Candidate, reason: &str) -> Self {
+        let mut branch = self.clone();
+        let key = entry.key();
+        let label = if entry.version_number.is_empty() {
+            &entry.version_id
+        } else {
+            &entry.version_number
+        };
+        branch
+            .ruled_out
+            .insert((key.clone(), entry.version_id.clone()));
+        branch
+            .avoided
+            .push((key, label.clone(), reason.to_string()));
+        branch
     }
 }
 
-/// What to move on the next attempt.
-struct Backtrack {
-    slug: String,
-    version_id: String,
-    /// The version as a human reads it, for the note the caller sees.
-    label: String,
-    reason: String,
-}
-
-/// Which mod to move backwards, and why.
-///
-/// The culprit is the mod that *declared* the requirement, not the one that failed to satisfy it:
-/// the failing side is already as new as it can be, so the parent is the only thing left with a
-/// choice. `None` means every candidate that could plausibly fix it has been tried.
-fn backtrack(resolution: &Resolution, bans: &Bans) -> Option<Backtrack> {
-    for diag in &resolution.diagnostics {
+/// A conflict between ranges rules out a combination, not either parent on its own.
+/// Try changing the reported parent first, then each other parent of the same dependency.
+fn backtrack(solver: &Solver<'_>) -> Vec<Bans> {
+    for diag in &solver.diagnostics {
         if diag.severity != Severity::Blocker {
             continue;
         }
-        let culprit = match diag.kind {
+        let parent = match diag.kind {
             DiagnosticKind::MissingRequiredDependency
             | DiagnosticKind::VersionRequirementViolated
-            | DiagnosticKind::Incompatible => match diag.required_by.last() {
-                Some(parent) => parent.clone(),
-                None => diag.project.clone(),
-            },
+            | DiagnosticKind::OnlyPrereleaseAvailable
+            | DiagnosticKind::Incompatible => diag.required_by.last(),
             // Nothing to move: the project has no version for this target at all.
             _ => continue,
         };
-        let Some(entry) = resolution.mods.iter().find(|m| m.slug == culprit) else {
+        let Some(parent) = parent else {
             continue;
         };
-        if bans.is_banned(&entry.slug, &entry.version_id) {
-            continue;
+        let mut branches = Vec::new();
+        if solver.alternatives.contains(parent)
+            && let Some(entry) = solver.selected.iter().find(|m| m.key() == *parent)
+        {
+            branches.push(solver.bans.excluding(entry, &diag.message));
         }
-        return Some(Backtrack {
-            slug: entry.slug.clone(),
-            version_id: entry.version_id.clone(),
-            label: match entry.version_number.is_empty() {
-                true => entry.version_id.clone(),
-                false => entry.version_number.clone(),
-            },
-            reason: diag.message.clone(),
-        });
+        if diag.kind == DiagnosticKind::VersionRequirementViolated {
+            for entry in &solver.selected {
+                let key = entry.key();
+                if key == *parent || !solver.alternatives.contains(&key) {
+                    continue;
+                }
+                if solver.edges_of(entry).iter().any(|e| {
+                    e.kind == EdgeKind::Required
+                        && e.requirement != Requirement::Any
+                        && solver.canonical(&e.project) == diag.project
+                }) {
+                    branches.push(solver.bans.excluding(entry, &diag.message));
+                    if branches.len() >= MAX_ATTEMPTS {
+                        break;
+                    }
+                }
+            }
+        }
+        if !branches.is_empty() {
+            return branches;
+        }
     }
-    None
+    Vec::new()
 }
 
 /// Resolve `declared` for `target`, carrying over what `current` already satisfies.
@@ -370,19 +411,42 @@ pub fn resolve(
     index: &dyn CandidateIndex,
 ) -> Result<Resolution> {
     let mut bans = Bans::default();
-    let mut resolution = attempt(target, declared, current, index, &bans)?;
+    let mut pending: VecDeque<Bans> = VecDeque::new();
+    let mut hints = Constraints::new();
+    let mut result = attempt(target, declared, current, index, &bans, &hints);
 
-    for _ in 1..MAX_ATTEMPTS {
-        if resolution.is_complete() {
-            break;
+    for used in 1..MAX_ATTEMPTS {
+        // A later parent can narrow a choice already made, including a declared root.
+        // Rebuild the closure with those constraints before changing parents. Rebuilding
+        // also removes children pulled in only by a superseded version.
+        match result.next {
+            Retry::Refine(late) => hints = late,
+            Retry::Branches(branches) => {
+                if result.resolution.is_complete() {
+                    break;
+                }
+                // Breadth first: changing B alone may work even when changing A did
+                // not. Do not carry the failed branch's exclusions or notes into it.
+                for branch in branches {
+                    if pending.len() >= MAX_ATTEMPTS - used {
+                        break;
+                    }
+                    if !pending.iter().any(|b| b.ruled_out == branch.ruled_out) {
+                        pending.push_back(branch);
+                    }
+                }
+                let Some(next) = pending.pop_front() else {
+                    break;
+                };
+                bans = next;
+                // Constraints from a parent version being abandoned are no longer authoritative.
+                hints.clear();
+            }
         }
-        let Some(step) = backtrack(&resolution, &bans) else {
-            break;
-        };
-        bans.ban(&step.slug, &step.version_id, &step.label, &step.reason);
-        resolution = attempt(target, declared, current, index, &bans)?;
+        result = attempt(target, declared, current, index, &bans, &hints);
     }
 
+    let mut resolution = result.resolution;
     if resolution.is_complete() {
         // Say which versions were skipped and why, so an unexpected older pin is explained.
         for (slug, version, reason) in &bans.avoided {
@@ -399,14 +463,61 @@ pub fn resolve(
     Ok(resolution)
 }
 
+type Constraints = HashMap<String, Vec<Requirement>>;
+
+struct Attempt {
+    resolution: Resolution,
+    next: Retry,
+}
+
+enum Retry {
+    Refine(Constraints),
+    Branches(Vec<Bans>),
+}
+
+fn needs_refinement(solver: &Solver<'_>, late: &Constraints) -> bool {
+    if late == solver.late_requirements {
+        return false;
+    }
+    // Discard stale requirements from a version changed during refinement.
+    if !solver.late_requirements.is_empty() {
+        return true;
+    }
+    solver.diagnostics.iter().any(|d| {
+        if !matches!(
+            d.kind,
+            DiagnosticKind::VersionRequirementViolated | DiagnosticKind::UnknownDependencyVersion
+        ) {
+            return false;
+        }
+        let Some(ranges) = late.get(&d.project) else {
+            return false;
+        };
+        // Do not spend the retry budget rebuilding the same choice when the
+        // late ranges alone already exclude every version of a shared root.
+        ranges.len() == 1
+            || match solver.index.lookup(&d.project) {
+                Known::Project { candidates, .. } => candidates.iter().any(|c| {
+                    fits_target(c, solver.target)
+                        && ranges
+                            .iter()
+                            .all(|r| verdict(c, Some(r)) != Truth::Violated)
+                }),
+                Known::Unindexed => false,
+            }
+    })
+}
+
 fn attempt(
     target: &Target,
     declared: &[Declared],
     current: &Lock,
     index: &dyn CandidateIndex,
     bans: &Bans,
-) -> Result<Resolution> {
-    let mut solver = Solver::new(target, current, index, bans);
+    hints: &Constraints,
+) -> Attempt {
+    let mut solver = Solver::new(target, current, index, bans, hints);
+    let mut late = Constraints::new();
     // Multiple declarations can name a project by slug or registry id. Apply
     // their intersection before selection, not just whichever alias came first.
     for dep in declared {
@@ -439,17 +550,20 @@ fn attempt(
     };
     while let Some(i) = queue.pop_front() {
         let parent = solver.selected[i].clone();
-        let chain = solver.path_of(&parent.slug);
+        let chain = solver.path_of(&parent.key());
         let edges: Vec<Edge> = solver
             .edges_of(&parent)
             .into_iter()
             .filter(|e| e.kind == EdgeKind::Required)
             .collect();
         for edge in edges {
-            if let Taken::Selected(_) =
-                solver.take(&edge.project, Some(&edge.requirement), &chain, false)
-            {
-                queue.push_back(solver.selected.len() - 1);
+            match solver.take(&edge.project, Some(&edge.requirement), &chain, false) {
+                Taken::Selected(_) => queue.push_back(solver.selected.len() - 1),
+                Taken::Already if edge.requirement != Requirement::Any => {
+                    let key = solver.canonical(&edge.project);
+                    late.entry(key).or_default().push(edge.requirement);
+                }
+                _ => {}
             }
         }
     }
@@ -468,11 +582,18 @@ fn attempt(
         .map(|c| solver.lock_entry(c))
         .collect();
 
-    Ok(Resolution {
-        mods,
-        diagnostics: solver.diagnostics.clone(),
-        changes,
-    })
+    Attempt {
+        next: if needs_refinement(&solver, &late) {
+            Retry::Refine(late)
+        } else {
+            Retry::Branches(backtrack(&solver))
+        },
+        resolution: Resolution {
+            mods,
+            diagnostics: solver.diagnostics,
+            changes,
+        },
+    }
 }
 
 /// Evaluate one edge against the selected set.
@@ -483,7 +604,7 @@ fn attempt(
 pub fn evaluate(edge: &Edge, selected: &[Candidate], index: &dyn CandidateIndex) -> Truth {
     let matching: Vec<&Candidate> = selected
         .iter()
-        .filter(|c| c.project == edge.project || c.slug == edge.project)
+        .filter(|c| c.matches(&edge.project))
         .collect();
 
     match edge.kind {
@@ -598,6 +719,41 @@ fn verdict(candidate: &Candidate, requirement: Option<&Requirement>) -> Truth {
     }
 }
 
+/// Apply every known required edge before comparing publication dates or release
+/// channels. When no candidate satisfies the intersection keep an unknown version
+/// ahead of a known violation. If all violate, evaluate_edges attributes the conflict
+/// to the relevant parent and allows bounded parent backtracking.
+fn constrained<'a>(fits: Vec<&'a Candidate>, incoming: &[&Requirement]) -> Vec<&'a Candidate> {
+    if incoming.is_empty() {
+        fits
+    } else {
+        let mut satisfied = Vec::new();
+        let mut unknown = Vec::new();
+        for &candidate in &fits {
+            let mut uncertain = false;
+            let viable = incoming.iter().all(|r| {
+                let result = verdict(candidate, Some(r));
+                uncertain |= result == Truth::Unknown;
+                result != Truth::Violated
+            });
+            if viable {
+                if uncertain {
+                    unknown.push(candidate);
+                } else {
+                    satisfied.push(candidate);
+                }
+            }
+        }
+        if !satisfied.is_empty() {
+            satisfied
+        } else if !unknown.is_empty() {
+            unknown
+        } else {
+            fits
+        }
+    }
+}
+
 fn requirement_text(requirement: &Requirement) -> String {
     match requirement {
         Requirement::Any => "*".to_string(),
@@ -682,12 +838,15 @@ struct Solver<'a> {
     /// Versions an earlier attempt already ruled out.
     bans: &'a Bans,
     selected: Vec<Candidate>,
+    /// Projects with at least one other eligible, untried version.
+    alternatives: HashSet<String>,
     /// Canonical slugs (and project ids) that are selected or already diagnosed.
     handled: HashSet<String>,
     /// Path from a declared root to a project, excluding the project itself.
     chains: HashMap<String, Vec<String>>,
     declared: HashSet<String>,
-    root_requirements: HashMap<String, Vec<Requirement>>,
+    root_requirements: Constraints,
+    late_requirements: &'a Constraints,
     dropped: Vec<String>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -698,6 +857,7 @@ impl<'a> Solver<'a> {
         current: &'a Lock,
         index: &'a dyn CandidateIndex,
         bans: &'a Bans,
+        late_requirements: &'a Constraints,
     ) -> Self {
         Solver {
             target,
@@ -705,20 +865,19 @@ impl<'a> Solver<'a> {
             current,
             bans,
             selected: Vec::new(),
+            alternatives: HashSet::new(),
             handled: HashSet::new(),
             chains: HashMap::new(),
             declared: HashSet::new(),
             root_requirements: HashMap::new(),
+            late_requirements,
             dropped: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
 
     fn canonical(&self, request: &str) -> String {
-        match self.index.lookup(request) {
-            Known::Project { canonical, .. } => canonical,
-            Known::Unindexed => request.to_string(),
-        }
+        self.index.canonical(request)
     }
 
     fn is_handled(&self, request: &str) -> bool {
@@ -868,45 +1027,53 @@ impl<'a> Solver<'a> {
             fits
         };
 
-        let releases: Vec<&Candidate> = fits
-            .iter()
-            .copied()
-            .filter(|c| c.channel == Channel::Release)
-            .collect();
+        // A forbidden prerelease cannot rescue a failed intersection. Keep eligible
+        // releases for the parent-specific range diagnostic and possible backtracking.
+        let mut fits = fits;
+        if self.target.prerelease == Prerelease::Disallow {
+            fits.retain(|c| c.channel == Channel::Release);
+        }
 
-        // Pre-release policy, named after `uv --prerelease`.
-        let selectable: Vec<&Candidate> = match self.target.prerelease {
-            Prerelease::Disallow => {
-                if releases.is_empty() {
-                    let message = format!(
-                        "{canonical} only has prerelease versions for minecraft {}",
-                        self.target.minecraft
-                    );
-                    self.diagnose(
-                        DiagnosticKind::OnlyPrereleaseAvailable,
-                        Severity::Blocker,
-                        canonical.clone(),
-                        chain,
-                        message,
-                        Some("allow prereleases, or pin a released version".to_string()),
-                    );
-                    return Taken::Failed;
-                }
-                releases
-            }
-            Prerelease::Allow => fits,
-            // A release is preferred; prereleases are the fallback, and the warning below says so.
-            Prerelease::IfNecessary if releases.is_empty() => fits,
-            Prerelease::IfNecessary => releases,
-        };
+        let incoming = self
+            .late_requirements
+            .get(&canonical)
+            .into_iter()
+            .flatten()
+            .chain(requirement.filter(|_| !root))
+            .filter(|r| **r != Requirement::Any)
+            .collect::<Vec<_>>();
+        let mut selectable = constrained(fits, &incoming);
+        if selectable.is_empty() {
+            self.diagnose(
+                DiagnosticKind::OnlyPrereleaseAvailable,
+                Severity::Blocker,
+                canonical.clone(),
+                chain,
+                format!(
+                    "{canonical} only has prerelease versions for minecraft {}",
+                    self.target.minecraft
+                ),
+                Some("allow prereleases, or pin a released version".to_string()),
+            );
+            return Taken::Failed;
+        }
+        // Only prefer a release if a release also fits the requirements.
+        if self.target.prerelease == Prerelease::IfNecessary
+            && selectable.iter().any(|c| c.channel == Channel::Release)
+        {
+            selectable.retain(|c| c.channel == Channel::Release);
+        }
 
         // Backtracking is what rules versions out, and a project whose every version is ruled out
         // is still selected: the blockers from this attempt are what the caller has to see.
         let unbanned: Vec<&Candidate> = selectable
             .iter()
             .copied()
-            .filter(|c| !self.bans.is_banned(&c.slug, &c.version_id))
+            .filter(|c| !self.bans.is_banned(&canonical, &c.version_id))
             .collect();
+        if unbanned.len() > 1 {
+            self.alternatives.insert(canonical.clone());
+        }
         let selectable = match unbanned.is_empty() {
             true => selectable,
             false => unbanned,
@@ -921,7 +1088,7 @@ impl<'a> Solver<'a> {
                 _ => "alpha",
             };
             let message = format!(
-                "{canonical} resolved to a {channel} version: no release supports minecraft {}",
+                "{canonical} resolved to a {channel} version: no release meets the requirements for minecraft {}",
                 self.target.minecraft
             );
             self.diagnose(
@@ -934,14 +1101,9 @@ impl<'a> Solver<'a> {
             );
         }
 
-        self.chains.insert(canonical, chain.to_vec());
+        self.chains.insert(canonical.clone(), chain.to_vec());
         self.selected.push(chosen);
-        Taken::Selected(
-            self.selected
-                .last()
-                .map(|c| c.slug.clone())
-                .unwrap_or_default(),
-        )
+        Taken::Selected(canonical)
     }
 
     /// Minimum-change first: keep the locked version when it is still selectable and still
@@ -952,19 +1114,18 @@ impl<'a> Solver<'a> {
         requirement: Option<&Requirement>,
         prerelease: Prerelease,
     ) -> &'b Candidate {
-        let (slug, project) = match selectable.first() {
-            Some(c) => (c.slug.as_str(), c.project.as_str()),
-            None => ("", ""),
-        };
+        let first = selectable[0];
+        let slug = first.key();
+        let project = first.project.as_str();
         // `--upgrade` is the only thing that ignores the pinned version, and it has to happen here
         // rather than by filtering the lock: `Change` is reported against the real lock.
-        let kept = match self.target.upgrade.covers(slug, project) {
+        let kept = match self.target.upgrade.covers(&slug, project) {
             true => None,
             false => self
                 .current
                 .mods
                 .iter()
-                .find(|m| m.slug == slug || m.project_id == project)
+                .find(|m| m.key() == slug || m.project_id == project)
                 .map(|m| m.version_id.clone()),
         };
         if let Some(version_id) = kept
@@ -998,18 +1159,21 @@ impl<'a> Solver<'a> {
     /// registry knows are kept, because it may name a project the jar spells differently. An edge
     /// that points back at the candidate itself is not an edge.
     fn edges_of(&self, candidate: &Candidate) -> Vec<Edge> {
-        let jar = self.index.jar_edges(&candidate.sha1);
-        if jar.is_empty() {
-            return candidate.dependencies.clone();
-        }
+        let jar = self.index.jar_edges(&candidate.sha1, &candidate.project);
         let mut merged: Vec<Edge> = jar
             .into_iter()
-            .filter(|edge| edge.project != candidate.project && edge.project != candidate.slug)
+            .filter(|edge| !candidate.matches(&edge.project))
             .collect();
+        let jar_count = merged.len();
         for edge in &candidate.dependencies {
-            let declared = merged
-                .iter()
-                .any(|j| j.project == edge.project && j.kind == edge.kind);
+            if candidate.matches(&edge.project) {
+                continue;
+            }
+            let declared = merged[..jar_count].iter().any(|j| {
+                j.kind == edge.kind
+                    && (j.project == edge.project
+                        || self.canonical(&j.project) == self.canonical(&edge.project))
+            });
             if !declared {
                 merged.push(edge.clone());
             }
@@ -1021,12 +1185,9 @@ impl<'a> Solver<'a> {
     fn evaluate_edges(&mut self) {
         let mut extra: Vec<Diagnostic> = Vec::new();
         for candidate in &self.selected {
-            let chain = self.path_of(&candidate.slug);
+            let chain = self.path_of(&candidate.key());
             for edge in self.edges_of(candidate) {
-                let target = self
-                    .selected
-                    .iter()
-                    .find(|s| s.project == edge.project || s.slug == edge.project);
+                let target = self.selected.iter().find(|s| s.matches(&edge.project));
                 match edge.kind {
                     // A required dependency that is not selected at all was already reported by
                     // the closure; only a selected-but-unsatisfying one is judged here.
@@ -1038,11 +1199,11 @@ impl<'a> Solver<'a> {
                             Truth::Violated => extra.push(Diagnostic {
                                 severity: Severity::Blocker,
                                 kind: DiagnosticKind::VersionRequirementViolated,
-                                project: target.slug.clone(),
+                                project: target.key(),
                                 required_by: chain.clone(),
                                 message: format!(
                                     "{} {} does not satisfy the requirement {required} declared by {}",
-                                    target.slug, target.version_number, candidate.slug
+                                    target.key(), target.version_number, candidate.key()
                                 ),
                                 fix: Some(
                                     "pin another version, or relax the declared requirement".to_string(),
@@ -1051,11 +1212,11 @@ impl<'a> Solver<'a> {
                             Truth::Unknown => extra.push(Diagnostic {
                                 severity: Severity::Warning,
                                 kind: DiagnosticKind::UnknownDependencyVersion,
-                                project: target.slug.clone(),
+                                project: target.key(),
                                 required_by: chain.clone(),
                                 message: format!(
                                     "cannot verify that {} satisfies {required} required by {} (the file does not name a version)",
-                                    target.slug, candidate.slug
+                                    target.key(), candidate.key()
                                 ),
                                 fix: Some("pin an explicit version".to_string()),
                             }),
@@ -1064,7 +1225,7 @@ impl<'a> Solver<'a> {
                     EdgeKind::Incompatible => {
                         if evaluate(&edge, &self.selected, self.index) == Truth::Violated {
                             let other = target
-                                .map(|t| t.slug.clone())
+                                .map(Candidate::key)
                                 .unwrap_or_else(|| edge.project.clone());
                             let other_version =
                                 target.map(|t| t.version_number.clone()).unwrap_or_default();
@@ -1075,11 +1236,11 @@ impl<'a> Solver<'a> {
                             extra.push(Diagnostic {
                                 severity: Severity::Blocker,
                                 kind: DiagnosticKind::Incompatible,
-                                project: candidate.slug.clone(),
+                                project: candidate.key(),
                                 required_by: chain.clone(),
                                 message: format!(
                                     "{} declares incompatibility with {other}{wanted}, and {other} {other_version} is selected",
-                                    candidate.slug
+                                    candidate.key()
                                 ),
                                 fix: Some("remove one of them".to_string()),
                             });
@@ -1097,16 +1258,16 @@ impl<'a> Solver<'a> {
             .current
             .mods
             .iter()
-            .find(|m| m.slug == candidate.slug || m.project_id == candidate.project)
+            .find(|m| m.key() == candidate.key() || m.project_id == candidate.project)
         else {
-            return Change::Added(candidate.slug.clone());
+            return Change::Added(candidate.key());
         };
         if existing.version_id == candidate.version_id {
-            return Change::Kept(candidate.slug.clone());
+            return Change::Kept(candidate.key());
         }
         let from = existing.version_id.clone();
         let to = candidate.version_id.clone();
-        let project = candidate.slug.clone();
+        let project = candidate.key();
         let was = match self.index.lookup(&candidate.project) {
             Known::Project { candidates, .. } => candidates
                 .into_iter()
@@ -1141,7 +1302,7 @@ impl<'a> Solver<'a> {
             fallback_urls: Vec::new(),
             size: candidate.size,
             path: candidate.path.clone(),
-            declared: self.declared.contains(&candidate.slug),
+            declared: self.declared.contains(&candidate.key()),
             dependencies,
             side: side_of(candidate.environment).to_string(),
             client_env: None,
@@ -1290,7 +1451,7 @@ mod tests {
             }
         }
 
-        fn jar_edges(&self, sha1: &str) -> Vec<Edge> {
+        fn jar_edges(&self, sha1: &str, _owner: &str) -> Vec<Edge> {
             self.jar.get(sha1).cloned().unwrap_or_default()
         }
     }
@@ -1599,6 +1760,268 @@ mod tests {
 
         let diag = find(&res, DiagnosticKind::VersionRequirementViolated);
         assert!(diag.message.contains(">=0.6.0"), "{}", diag.message);
+    }
+
+    #[test]
+    fn a_required_range_filters_candidates_before_upgrade_and_pin_preference() {
+        let mut parent = release("parent", "1", "2026-01-01");
+        parent.dependencies.push(required("child"));
+        let index = Index::default()
+            .with("parent", vec![parent])
+            .with_jar_edges(
+                "parent-1-sha1",
+                vec![module_edge(
+                    "child-proj",
+                    EdgeKind::Required,
+                    "<2.0.0",
+                    Dialect::Fabric,
+                )],
+            )
+            .with(
+                "child",
+                vec![
+                    release("child", "2.0.0", "2026-02-01"),
+                    release("child", "1.5.0", "2026-01-01"),
+                    release("child", "1.4.0", "2025-12-01"),
+                ],
+            );
+        for (upgrade, pin, expected) in [
+            (Upgrade::All, "child-1.4.0", "1.5.0"),
+            (Upgrade::None, "child-1.4.0", "1.4.0"),
+            (Upgrade::None, "child-2.0.0", "1.5.0"),
+        ] {
+            let target = Target {
+                upgrade,
+                ..target()
+            };
+            let result = resolve(
+                &target,
+                &[declared("parent")],
+                &lock_with(&[("child", pin)]),
+                &index,
+            )
+            .unwrap();
+            assert!(result.is_complete(), "{:?}", result.diagnostics);
+            assert_eq!(selected(&result, "child").unwrap().version_number, expected);
+            assert_eq!(selected(&result, "parent").unwrap().dependencies, ["child"]);
+        }
+    }
+
+    #[test]
+    fn later_requirements_narrow_shared_dependencies_and_rebuild_their_closure() {
+        let mut lower = release("lower", "1", "2026-03-01");
+        lower.dependencies.push(module_edge(
+            "child",
+            EdgeKind::Required,
+            ">=1.2.0",
+            Dialect::Fabric,
+        ));
+        let mut upper = release("upper", "1", "2026-03-01");
+        upper.dependencies.push(module_edge(
+            "child-proj",
+            EdgeKind::Required,
+            "<2.0.0",
+            Dialect::Fabric,
+        ));
+        let mut latest = release("child", "2.0.0", "2026-03-01");
+        latest.dependencies.push(required("obsolete"));
+        let index = Index::default()
+            .with("lower", vec![lower])
+            .with("upper", vec![upper])
+            .with("obsolete", vec![release("obsolete", "1", "2026-02-01")])
+            .with(
+                "child",
+                vec![
+                    latest,
+                    release("child", "1.0.0", "2026-02-01"),
+                    release("child", "1.5.0", "2026-01-01"),
+                ],
+            );
+        for names in [
+            vec!["lower", "upper"],
+            vec!["upper", "lower"],
+            vec!["child", "lower", "upper"],
+        ] {
+            let roots: Vec<_> = names.iter().map(|s| declared(s)).collect();
+            let result = resolve(&target(), &roots, &lock_with(&[]), &index).unwrap();
+            assert!(result.is_complete(), "{:?}", result.diagnostics);
+            let chosen = selected(&result, "child").unwrap();
+            assert_eq!(chosen.version_number, "1.5.0");
+            assert_eq!(chosen.declared, names.contains(&"child"));
+            assert!(selected(&result, "obsolete").is_none());
+        }
+    }
+
+    #[test]
+    fn conflicting_ranges_can_move_the_other_parent_when_one_is_fixed() {
+        let parent = |slug, version, date, range| {
+            let mut p = release(slug, version, date);
+            p.dependencies.push(module_edge(
+                "child",
+                EdgeKind::Required,
+                range,
+                Dialect::Fabric,
+            ));
+            p
+        };
+        let index = Index::default()
+            .with("fixed", vec![parent("fixed", "1", "2026-03-01", "<2.0.0")])
+            .with(
+                "movable",
+                vec![
+                    parent("movable", "2", "2026-03-01", ">=2.0.0"),
+                    parent("movable", "1", "2026-02-01", ">=1.0.0"),
+                ],
+            )
+            .with(
+                "child",
+                vec![
+                    release("child", "2.0.0", "2026-03-01"),
+                    release("child", "1.5.0", "2026-02-01"),
+                ],
+            );
+        for roots in [
+            [declared("fixed"), declared("movable")],
+            [declared("movable"), declared("fixed")],
+        ] {
+            let result = resolve(&target(), &roots, &lock_with(&[]), &index).unwrap();
+            assert!(result.is_complete(), "{:?}", result.diagnostics);
+            assert_eq!(selected(&result, "child").unwrap().version_number, "1.5.0");
+            assert_eq!(selected(&result, "movable").unwrap().version_number, "1");
+            assert_eq!(
+                find(&result, DiagnosticKind::AvoidedConflict).project,
+                "movable"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_dependency_conflicts_try_each_parent_in_a_separate_branch() {
+        let parent = |slug, version, range| {
+            let date = if version == "2.0.0" {
+                "2026-03-01"
+            } else {
+                "2026-02-01"
+            };
+            let mut p = release(slug, version, date);
+            p.dependencies.push(module_edge(
+                "lib",
+                EdgeKind::Required,
+                range,
+                Dialect::Fabric,
+            ));
+            p
+        };
+        // With lib 2 the conflict names A. Downgrading A can never work, but
+        // keeping A2 and downgrading B alone allows both parents to use lib 1.
+        let index = Index::default()
+            .with(
+                "a",
+                vec![
+                    parent("a", "2.0.0", "<2.0.0"),
+                    parent("a", "1.0.0", ">=3.0.0"),
+                ],
+            )
+            .with(
+                "b",
+                vec![
+                    parent("b", "2.0.0", ">=2.0.0 <3.0.0"),
+                    parent("b", "1.0.0", "<2.0.0"),
+                ],
+            )
+            .with(
+                "lib",
+                vec![
+                    release("lib", "2.0.0", "2026-03-01"),
+                    release("lib", "1.0.0", "2026-02-01"),
+                    release("lib", "3.0.0", "2026-01-01"),
+                ],
+            );
+        for roots in [
+            vec![declared("a"), declared("b")],
+            vec![declared("b"), declared("a")],
+            vec![declared("lib"), declared("a"), declared("b")],
+        ] {
+            let result = resolve(&target(), &roots, &lock_with(&[]), &index).unwrap();
+            assert!(result.is_complete(), "{:?}", result.diagnostics);
+            assert_eq!(selected(&result, "a").unwrap().version_number, "2.0.0");
+            assert_eq!(selected(&result, "b").unwrap().version_number, "1.0.0");
+            assert_eq!(selected(&result, "lib").unwrap().version_number, "1.0.0");
+            let avoided: Vec<_> = result
+                .diagnostics
+                .iter()
+                .filter(|d| d.kind == DiagnosticKind::AvoidedConflict)
+                .map(|d| d.project.as_str())
+                .collect();
+            assert_eq!(avoided, ["b"]);
+        }
+    }
+
+    #[test]
+    fn ranges_apply_before_release_preference_but_cannot_override_a_prerelease_ban() {
+        let mut parent = release("parent", "2", "2026-03-01");
+        parent.dependencies.push(module_edge(
+            "child",
+            EdgeKind::Required,
+            "<2.0.0",
+            Dialect::Fabric,
+        ));
+        let mut beta = release("child", "1.5.0", "2026-01-01");
+        beta.channel = Channel::Beta;
+        let index = Index::default()
+            .with("parent", vec![parent, release("parent", "1", "2026-02-01")])
+            .with("child", vec![release("child", "2.0.0", "2026-02-01"), beta]);
+        let roots = [declared("child"), declared("parent")];
+        for (prerelease, parent, child) in [
+            (Prerelease::IfNecessary, "2", "1.5.0"),
+            (Prerelease::Disallow, "1", "2.0.0"),
+        ] {
+            let target = Target {
+                prerelease,
+                ..target()
+            };
+            let result = resolve(&target, &roots, &lock_with(&[]), &index).unwrap();
+            assert!(result.is_complete(), "{:?}", result.diagnostics);
+            assert_eq!(selected(&result, "child").unwrap().version_number, child);
+            assert_eq!(selected(&result, "parent").unwrap().version_number, parent);
+        }
+    }
+
+    #[test]
+    fn selecting_one_registry_does_not_upgrade_or_declare_another_registrys_namesake() {
+        let mut mr = release("jei", "1", "2026-01-01");
+        mr.dependencies.push(required("cf:238222"));
+        let cf = |version, date| {
+            let mut c = release("jei", version, date);
+            c.project = "cf:238222".into();
+            c.version_id = format!("cf-file-{version}");
+            c
+        };
+        let index = Index::default()
+            .with("jei", vec![mr])
+            .with("cf:jei", vec![cf("2", "2026-02-01"), cf("1", "2026-01-01")]);
+        let mut current = lock_with(&[("jei", "jei-1"), ("jei", "cf-file-1")]);
+        current.mods[1].project_id = "cf:238222".into();
+        for (upgrade, expected) in [("jei", "1"), ("cf:jei", "2")] {
+            let target = Target {
+                upgrade: Upgrade::Packages(vec![upgrade.into()]),
+                ..target()
+            };
+            let result = resolve(&target, &[declared("jei")], &current, &index).unwrap();
+            assert!(result.is_complete(), "{:?}", result.diagnostics);
+            assert_eq!(result.mods.len(), 2);
+            assert_eq!(result.mods[0].dependencies, ["cf:jei"]);
+            assert_eq!(result.mods[1].key(), "cf:jei");
+            assert_eq!(result.mods[1].version_number, expected);
+            assert!(!result.mods[1].declared);
+            if expected == "2" {
+                assert!(
+                    matches!(&result.changes[1],Change::Upgraded {project, ..} if project=="cf:jei")
+                );
+            } else {
+                assert_eq!(result.changes[1], Change::Kept("cf:jei".into()));
+            }
+        }
     }
 
     #[test]
