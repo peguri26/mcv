@@ -191,7 +191,9 @@ impl OutputLock {
                     root.display()
                 )
             })?;
-        Ok(Self(path))
+        let guard = Self(path);
+        crate::mc::modpack::require_no_pending_upgrade(root)?;
+        Ok(guard)
     }
 }
 

@@ -79,7 +79,7 @@ pub enum Command {
         /// Do not save to mcv.toml dependencies
         #[arg(long)]
         no_save: bool,
-        /// Resolve from cached facts only, without downloading candidate jars to read what they declare
+        /// Skip local-file lookup and candidate JAR downloads during resolution
         #[arg(long)]
         no_fetch: bool,
     },
@@ -102,7 +102,7 @@ pub enum Command {
     },
     /// Remove a mod from the instance
     Remove {
-        /// Slug or filename of the mod
+        /// Registry key or ID, unique filename, or exact instance-relative file path
         target: String,
     },
     /// Resolve dependencies and generate mcv.lock

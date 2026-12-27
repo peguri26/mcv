@@ -14,16 +14,13 @@ use crate::util;
 
 /// A jar handed over directly, and what a registry says about its bytes.
 struct LocalJar {
-    /// Where it now lives inside the instance: the fingerprints are computed from these bytes, so
-    /// the path travels with the entry rather than being rebuilt from its parts.
+    /// The original source. Never copy into the instance before validating the plan.
     path: PathBuf,
     /// The name it keeps inside the instance. The bytes are already here, so renaming them to the
     /// registry's convention would only force a pointless re-download.
     filename: String,
     subdir: String,
     sha1: String,
-    /// The published version these bytes are, when a registry claims them.
-    identified: Option<(index::CachedProject, modrinth::Version)>,
 }
 
 /// How a registry answered a question about these bytes.
@@ -47,12 +44,59 @@ pub async fn run(
     no_fetch: bool,
 ) -> Result<()> {
     let dir = std::env::current_dir()?;
+    let _guard = crate::server_pack::utils::OutputLock::acquire(&dir)?;
     let inst = Instance::load(&dir)?;
+    let mut lock = Lock::load_or_new(&dir)?;
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
     let cache = MetadataCache::new();
+    let local = read_local(&dir, &target, r#type)?;
+    if let Some(jar) = &local {
+        if lock.minecraft.id.is_empty()
+            && !crate::mc::version::is_selector(&inst.instance.minecraft)
+        {
+            lock.minecraft.id.clone_from(&inst.instance.minecraft);
+        }
+        if let Some(index) = lock
+            .mods
+            .iter()
+            .position(|m| m.path == jar.subdir && m.sha1.eq_ignore_ascii_case(&jar.sha1))
+        {
+            let existing = &lock.mods[index];
+            let dest = existing.destination(&dir)?;
+            if !dest.try_exists()? {
+                ModSync::install_local(&dl, &dir, lock, index, &jar.path).await?;
+                util::info(format!("restored {}", dest.display()));
+            } else if util::sha1_file(&dest)?.eq_ignore_ascii_case(&jar.sha1) {
+                util::info(format!(
+                    "{} is already installed as {}",
+                    jar.filename, existing.filename
+                ));
+            } else {
+                bail!(
+                    "existing file {} differs from the lock; check it before adding",
+                    dest.display()
+                );
+            }
+            return Ok(());
+        }
+        if lock
+            .mods
+            .iter()
+            .any(|m| m.path == jar.subdir && m.filename == jar.filename)
+        {
+            bail!("{} is already managed with different content", jar.filename);
+        }
+        if no_fetch {
+            record_local(&dl, &dir, lock, jar).await?;
+            util::info(format!("added local file: {} (--no-fetch)", jar.filename));
+            return Ok(());
+        }
+    }
+
     let target_spec = Target {
-        minecraft: inst.instance.minecraft.clone(),
+        minecraft: crate::mc::version::solve_minecraft(&dl, &inst.instance.minecraft, &lock)
+            .await?,
         loader: inst.instance.loader.clone(),
         prerelease: Prerelease::IfNecessary,
         exclude_newer: None,
@@ -60,73 +104,29 @@ pub async fn run(
         with_dependencies: !no_deps,
     };
 
-    // A path with a file behind it is a local install; anything else is a registry slug.
-    let mut local = copy_local(&dir, &target, r#type)?;
-    if let Some(jar) = local.as_mut() {
-        if no_fetch {
-            util::info(format!("not identifying {}: --no-fetch", jar.filename));
-        } else {
-            match identify(&dl, &cache, jar, Some(&target_spec)).await {
-                Identified::Claimed(pair) => jar.identified = Some(*pair),
-                // Nobody claims these bytes: the lock entry is the only record of the file, and
-                // the dependency graph simply has a hole where it is.
-                Identified::Unclaimed => {
-                    record_local(&dir, jar)?;
+    // A local file only participates in resolution when its bytes were identified.
+    let (project, identified) = match local.as_ref() {
+        Some(jar) => match identify(&dl, &cache, jar, Some(&target_spec)).await {
+            Identified::Claimed(pair) => {
+                let (project, version) = *pair;
+                (project, Some((jar, version)))
+            }
+            outcome => {
+                record_local(&dl, &dir, lock, jar).await?;
+                if matches!(outcome, Identified::Unclaimed) {
                     util::info(format!(
                         "added local file: {} (no registry claims these bytes)",
                         jar.filename
                     ));
-                    return Ok(());
-                }
-                // Saying "nobody publishes it" here would be a claim we cannot make.
-                Identified::Unknown => {
-                    record_local(&dir, jar)?;
+                } else {
                     util::warn(format!(
                         "added local file: {} (could not be identified: a lookup failed)",
                         jar.filename
                     ));
-                    return Ok(());
                 }
+                return Ok(());
             }
-        }
-    }
-
-    // Online slug: solve the whole declaration (existing mods plus this one) through the same
-    // resolver `mcv lock` uses, so adding a mod that cannot follow produces the same derivation
-    // instead of a one-off error. Nothing is written until the plan is complete.
-    let lock = Lock::load_or_new(&dir)?;
-
-    // These exact bytes are already installed under another name. Two jars holding one mod id is
-    // what a loader reports as a duplicate at startup, so the copy is undone rather than recorded.
-    if let Some(jar) = &local
-        && let Some(existing) = lock
-            .mods
-            .iter()
-            .find(|m| !m.sha1.is_empty() && m.sha1 == jar.sha1)
-    {
-        if (existing.path != jar.subdir || existing.filename != jar.filename)
-            && let Err(e) = std::fs::remove_file(dir.join(&jar.subdir).join(&jar.filename))
-        {
-            // The message below says it is installed; leaving a second jar for one mod id behind
-            // would be the duplicate a loader complains about, so say what happened.
-            util::warn(format!(
-                "could not remove the duplicate {}: {e:#}",
-                jar.filename
-            ));
-        }
-        util::info(format!(
-            "{} is already installed as {}",
-            jar.filename, existing.filename
-        ));
-        return Ok(());
-    }
-    let project = match &local {
-        Some(jar) => jar
-            .identified
-            .as_ref()
-            .expect("a local jar without an identified version returned above")
-            .0
-            .clone(),
+        },
         None => {
             let (source, key) = crate::mc::source::parse_project(&target);
             let entry = match index::project_meta(&dl, &cache, &key, Some(&target_spec)).await {
@@ -136,7 +136,7 @@ pub async fn run(
             if entry.slug != key {
                 util::info(format!("resolved '{target}' to '{}'", entry.slug));
             }
-            entry
+            (entry, None)
         }
     };
     // What this project answers to in a declaration, which for a non-default registry is the
@@ -145,21 +145,23 @@ pub async fn run(
         crate::mc::source::parse_project(&project.project_id).0,
         &project.slug,
     );
-    let slug = project.slug.clone();
 
+    let already_declared = inst.dependencies.keys().any(|key| {
+        let key = crate::mc::source::canonical(key);
+        key == declared_key || key == project.project_id
+    });
     let mut declared_inst = inst.clone();
-    declared_inst
-        .dependencies
-        .insert(declared_key.clone(), "*".to_string());
-
-    let already_locked = lock.mods.iter().any(|m| m.keys().contains(&declared_key));
+    if !already_declared {
+        declared_inst
+            .dependencies
+            .insert(declared_key.clone(), "*".to_string());
+    }
 
     // The version the user handed over is the version to keep: showing it to the resolver as the
     // current lock is what stops the minimum-change rule from moving the project to whatever is
     // newest and leaving the file they chose as a superseded one.
     let mut solve_lock = lock.clone();
-    if let Some(jar) = &local {
-        let version = &jar.identified.as_ref().expect("checked above").1;
+    if let Some((jar, version)) = &identified {
         if !fits_target(version, &target_spec) {
             util::warn(format!(
                 "{} is {} for {} / {}, which this instance ({} / {}) does not run; the resolution will pick another version",
@@ -191,7 +193,17 @@ pub async fn run(
         })
         .collect();
 
-    let installed = index::installed_facts(&dir, &lock);
+    let mut installed = index::installed_facts(&dir, &lock);
+    if let Some((jar, _)) = &identified
+        && let Ok(facts) = crate::mc::jarfacts::read_cached(&jar.sha1, &jar.path)
+    {
+        installed.push(index::InstalledArtifact {
+            sha1: jar.sha1.clone(),
+            project: project.project_id.clone(),
+            slug: project.slug.clone(),
+            facts,
+        });
+    }
     let budget = match no_fetch {
         true => Budget::cached_only(),
         false => Budget::default(),
@@ -214,57 +226,53 @@ pub async fn run(
     );
     super::lock::report(&plan, &target_spec, false);
     if !plan.complete {
-        bail!("'{slug}' was not added");
+        bail!("'{declared_key}' was not added");
     }
 
-    // `--no-save` means "install it, do not declare it", and a file the user handed over is the
-    // same thing when the project is not already declared — the entry must not claim to be
-    // declared, or the next `lock --check` would call the lock stale. A project that *is* declared
-    // stays declared: the user asked for it in `mcv.toml`, not for these particular bytes.
-    //
-    // "Already declared" is asked in the key a declaration is written under, which for a
-    // non-default registry is the qualified one: a Modrinth `jei` declaration says nothing about
-    // the CurseForge project of the same name.
-    let declared_keys: Vec<String> = inst
-        .dependencies
-        .keys()
-        .map(|key| crate::mc::source::canonical(key))
-        .collect();
-    let local_new = local
-        .as_ref()
-        .is_some_and(|_| !declared_keys.contains(&declared_key));
-    let install_only = no_save || local_new;
-    for m in &mut plan.mods {
-        if !m.keys().contains(&declared_key) {
-            continue;
+    let install_only = no_save || identified.is_some();
+    let selected = plan
+        .mods
+        .iter_mut()
+        .find(|m| m.project_id == project.project_id)
+        .with_context(|| format!("'{declared_key}' missing from the resolution"))?;
+    selected.declared = already_declared || !install_only;
+    let what = match &identified {
+        Some((jar, _)) if selected.sha1.eq_ignore_ascii_case(&jar.sha1) => {
+            selected.filename = jar.filename.clone();
+            selected.path = jar.subdir.clone();
+            format!(
+                "{} as '{declared_key}' {}",
+                jar.filename, selected.version_number
+            )
         }
-        if install_only {
-            m.declared = false;
-        }
-        // The file keeps the name it arrived under: the bytes are already here, and renaming
-        // them to the registry's convention would only force a pointless re-download. An entry
-        // the lock already had keeps its own name — a second copy of an installed jar is not
-        // the entry that owns it.
-        if let Some(jar) = &local
-            && !already_locked
+        Some(_) => format!(
+            "mod '{declared_key}' {} ({})",
+            selected.version_number, selected.filename
+        ),
+        None => format!("mod '{declared_key}'"),
+    };
+
+    let prepared =
+        super::lock::prepare_lock(&dir, &declared_inst, lock.clone(), &plan, &target_spec).await?;
+    let sync_plan = ModSync::plan_sync(&dir, &prepared, SideFilter::All)?;
+    for job in &sync_plan.to_download {
+        if job.dest.try_exists()?
+            && !lock
+                .mods
+                .iter()
+                .any(|m| m.destination(&dir).is_ok_and(|path| path == job.dest))
         {
-            m.filename = jar.filename.clone();
-            m.path = jar.subdir.clone();
+            bail!(
+                "refusing to overwrite an unmanaged file: {}",
+                job.dest.display()
+            );
         }
     }
-
-    if !install_only {
-        declared_inst.save(&dir)?;
-    }
-
-    // One writer for the lockfile, shared with `mcv lock` and `mcv pin --lock`.
-    crate::commands::mods::lock::write_lock(&dir, &declared_inst, lock, &plan, &target_spec)
-        .await?;
-
-    // Materialize the files: plan_sync also removes what this lock superseded.
-    let lock = Lock::load(&dir)?;
-    let sync_plan = ModSync::plan_sync(&dir, &lock, SideFilter::All)?;
-    let report = ModSync::apply(&dl, &dir, &sync_plan).await?;
+    let declaration = (!install_only && !already_declared).then_some(&declared_inst);
+    let source = local
+        .as_ref()
+        .map(|jar| (jar.path.as_path(), jar.sha1.as_str()));
+    let report = ModSync::apply_changes(&dl, &dir, &sync_plan, declaration, source).await?;
 
     let del_note = if report.deleted > 0 {
         format!(" ({} obsolete files removed)", report.deleted)
@@ -275,13 +283,6 @@ pub async fn run(
         0 => String::new(),
         n => format!(", {n} reused from the resolver cache"),
     };
-    let what = match &local {
-        Some(jar) => {
-            let version = &jar.identified.as_ref().expect("checked above").1;
-            format!("{} as '{slug}' {}", jar.filename, version.version_number)
-        }
-        None => format!("mod '{slug}'"),
-    };
     crate::util::info(format!(
         "added {what} ({} files downloaded{reused_note}, {} total active mods){del_note}",
         report.downloaded, report.target_mod_count
@@ -289,11 +290,17 @@ pub async fn run(
     Ok(())
 }
 
-/// Copy a path the user pointed at into the instance; `Ok(None)` when the argument was not a file.
-fn copy_local(dir: &Path, target: &str, r#type: Option<&str>) -> Result<Option<LocalJar>> {
+/// Inspect the source and destination without changing either one.
+fn read_local(dir: &Path, target: &str, r#type: Option<&str>) -> Result<Option<LocalJar>> {
     let p = PathBuf::from(target);
-    if !p.exists() {
+    if !p.try_exists()? {
+        if p.is_absolute() || p.components().count() > 1 {
+            bail!("local file not found: {}", p.display());
+        }
         return Ok(None);
+    }
+    if !p.is_file() {
+        bail!("expected a regular local file: {}", p.display());
     }
     // The type names are singular on the CLI; Minecraft's directories are plural
     let subdir = match r#type {
@@ -303,19 +310,21 @@ fn copy_local(dir: &Path, target: &str, r#type: Option<&str>) -> Result<Option<L
     };
     let filename = p
         .file_name()
+        .and_then(|name| name.to_str())
         .context("invalid file name")?
-        .to_string_lossy()
-        .to_string();
-    let dest = dir.join(subdir).join(&filename);
-    std::fs::create_dir_all(dest.parent().unwrap_or(dir))?;
-    std::fs::copy(&p, &dest)?;
-    let sha1 = util::sha1_file(&dest)?;
+        .to_owned();
+    let relative =
+        crate::server_pack::utils::validate_relative_path(&format!("{subdir}/{filename}"))?;
+    let dest = crate::server_pack::utils::checked_destination(dir, &relative)?;
+    let sha1 = util::sha1_file(&p)?;
+    if dest.try_exists()? && util::sha1_file(&dest)? != sha1 {
+        bail!("refusing to overwrite a different file: {}", dest.display());
+    }
     Ok(Some(LocalJar {
-        path: dest,
+        path: p,
         filename,
         subdir: subdir.to_string(),
         sha1,
-        identified: None,
     }))
 }
 
@@ -465,23 +474,19 @@ fn locked_from_version(
     }
 }
 
-/// Record a file nobody published: the lock entry is its only record.
-///
-/// Adding the same file twice replaces its entry instead of stacking a second one on the same
-/// destination, which would make `sync` and `verify` fight over which hash that path should have.
-fn record_local(dir: &Path, jar: &LocalJar) -> Result<()> {
-    let mut lock = Lock::load_or_new(dir)?;
+/// A local file has no registry metadata. Its only record is the lock.
+async fn record_local(dl: &Downloader, dir: &Path, mut lock: Lock, jar: &LocalJar) -> Result<()> {
     let entry = LockedMod {
         slug: jar.filename.clone(),
         project_id: String::new(),
         version_id: String::new(),
         version_number: String::new(),
-        name: String::new(),
+        name: jar.filename.clone(),
         filename: jar.filename.clone(),
         sha1: jar.sha1.clone(),
         url: String::new(),
         fallback_urls: Vec::new(),
-        size: 0,
+        size: std::fs::metadata(&jar.path)?.len().try_into()?,
         path: jar.subdir.clone(),
         declared: false,
         dependencies: Vec::new(),
@@ -489,16 +494,9 @@ fn record_local(dir: &Path, jar: &LocalJar) -> Result<()> {
         client_env: None,
         server_env: None,
     };
-    match lock
-        .mods
-        .iter_mut()
-        .find(|m| m.path == entry.path && m.filename == entry.filename)
-    {
-        Some(existing) => *existing = entry,
-        None => lock.mods.push(entry),
-    }
-    lock.save(dir)?;
-    Ok(())
+    let index = lock.mods.len();
+    lock.mods.push(entry);
+    ModSync::install_local(dl, dir, lock, index, &jar.path).await
 }
 
 #[cfg(test)]

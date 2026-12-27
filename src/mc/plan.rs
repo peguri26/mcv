@@ -167,18 +167,14 @@ pub fn superseded_entries(previous: &Lock, mods: &[LockedMod]) -> Vec<String> {
     let mut out: Vec<String> = previous
         .superseded
         .iter()
-        .filter(|entry| {
-            !mods
-                .iter()
-                .any(|m| format!("{}/{}", m.path, m.filename) == **entry)
-        })
+        .filter(|entry| !mods.iter().any(|m| m.relative_name() == **entry))
         .cloned()
         .collect();
     for old in &previous.mods {
         let still_wanted = mods
             .iter()
             .any(|m| m.path == old.path && m.filename == old.filename);
-        let entry = format!("{}/{}", old.path, old.filename);
+        let entry = old.relative_name();
         if !still_wanted && !out.contains(&entry) {
             out.push(entry);
         }
@@ -785,6 +781,17 @@ mod tests {
             .expect("a server mod requiring a client-only dependency");
         assert_eq!(diag.required_by, vec!["server-mod".to_string()]);
         assert_eq!(diag.severity, Severity::Warning);
+    }
+
+    #[test]
+    fn superseded_root_files_are_relative_and_can_be_reactivated() {
+        let mut previous = empty_lock();
+        let mut file = locked("a", "v1", "1.0", "both", &[]);
+        file.path.clear();
+        previous.mods.push(file.clone());
+        previous.superseded = superseded_entries(&previous, &[]);
+        assert_eq!(previous.superseded, ["a.jar"]);
+        assert!(superseded_entries(&previous, &[file]).is_empty());
     }
 
     #[test]

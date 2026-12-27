@@ -9,32 +9,33 @@ use crate::net::download::Downloader;
 /// Remove mod: delete file + clean up orphaned dependencies + update lockfile + remove toml declaration
 pub async fn run(target: &str) -> Result<()> {
     let dir = std::env::current_dir()?;
+    let _guard = crate::server_pack::utils::OutputLock::acquire(&dir)?;
     let mut inst = Instance::load(&dir)?;
     let lock = Lock::load(&dir)?;
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
 
-    let removed_mod = lock
-        .mods
-        .iter()
-        .find(|m| m.slug == target || m.filename == target)
-        .ok_or_else(|| {
-            anyhow::anyhow!("mod '{target}' not found (run 'mcv list' or 'mcv lock' to inspect)")
-        })?;
+    let index = ModSync::removal_index(&lock, target)?;
+    let removed = &lock.mods[index];
+    let slug = removed.key();
+    let name = &removed.name;
 
-    let slug = removed_mod.slug.clone();
-    let name = removed_mod.name.clone();
-
-    // 1. Remove from declared dependencies if present
-    if inst.dependencies.remove(&slug).is_some() {
-        inst.save(&dir)?;
+    let before = inst.dependencies.len();
+    if !removed.project_id.is_empty() || removed.declared {
+        let keys = removed.keys();
+        inst.dependencies.retain(|name, _| {
+            let key = crate::mc::source::canonical(name);
+            !keys.contains(&key)
+                || lock
+                    .mods
+                    .iter()
+                    .enumerate()
+                    .any(|(i, other)| i != index && other.declared && other.keys().contains(&key))
+        });
     }
-
-    // 2. Compute plan to delete mod and any orphaned transitive dependencies
-    let plan = ModSync::plan_remove(&dir, &inst, &lock, &slug)?;
-
-    // 3. Apply deletions and update lockfile
-    ModSync::apply(&dl, &dir, &plan).await?;
+    let plan = ModSync::plan_remove(&dir, &inst, &lock, index)?;
+    let declaration = (inst.dependencies.len() != before).then_some(&inst);
+    ModSync::apply_changes(&dl, &dir, &plan, declaration, None).await?;
 
     if plan.pruned_orphans > 0 {
         crate::util::info(format!(

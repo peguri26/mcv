@@ -16,6 +16,9 @@ pub async fn run(
         anyhow::bail!("--from is only supported with --target modpack");
     }
     let dir = std::env::current_dir()?;
+    let _guard = (!check && matches!(target, None | Some("mod" | "loader")))
+        .then(|| crate::server_pack::utils::OutputLock::acquire(&dir))
+        .transpose()?;
     let inst = Instance::load(&dir)?;
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
@@ -120,14 +123,7 @@ async fn apply_upgrade(
 ) -> Result<crate::mc::modsync::SyncReport> {
     plan.ensure_repairable()?;
     if old.mods.iter().any(|m| m.declared) {
-        use crate::server_pack::utils::checked_destination;
-        use std::path::Path;
-        let original = checked_destination(dir, Path::new("mcv.lock"))?;
-        let backup = checked_destination(dir, Path::new("mcv.lock.bak"))?;
-        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-        std::io::copy(&mut std::fs::File::open(original)?, staged.as_file_mut())?;
-        staged.as_file().sync_all()?;
-        staged.persist(backup)?;
+        super::backup_metadata(dir, "mcv.lock")?;
         crate::util::info("backed up current lockfile to mcv.lock.bak");
     }
     crate::mc::modsync::ModSync::apply(dl, dir, plan).await

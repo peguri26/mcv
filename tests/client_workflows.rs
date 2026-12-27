@@ -22,6 +22,58 @@ fn query(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn unknown_lock_schema_is_never_rewritten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(root, root, &["init", "--mc", "1.21.1"], true);
+    let lock = "version=2\nfuture=42\n[minecraft]\nid='1.21.1'\nsha1=''\n";
+    fs::write(root.join("mcv.lock"), lock).unwrap();
+    fs::write(root.join("one.jar"), b"test").unwrap();
+    invoke(root, root, &["lock", "--check", "--json"], false);
+    invoke(root, root, &["add", "one.jar", "--no-fetch"], false);
+    assert_eq!(fs::read_to_string(root.join("mcv.lock")).unwrap(), lock);
+    assert!(!root.join("mods/one.jar").exists());
+}
+
+#[test]
+fn unchanged_pin_preserves_exact_loader_and_failed_relock_keeps_both_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(
+        root,
+        root,
+        &[
+            "init",
+            "--mc",
+            "1.21.1",
+            "--loader",
+            "fabric",
+            "--loader-version",
+            "0.16.9",
+        ],
+        true,
+    );
+    let declaration = root.join("mcv.toml");
+    let original = fs::read_to_string(&declaration).unwrap();
+    assert_eq!(query(root, &["pin", "1.21.1", "--json"])["changed"], false);
+    assert_eq!(fs::read_to_string(&declaration).unwrap(), original);
+    assert!(!root.join("mcv.toml.bak").exists());
+    let modified = original.replace("[dependencies]", "[dependencies]\nexample = \"*\"");
+    assert!(modified.contains("example"));
+    fs::write(&declaration, &modified).unwrap();
+    let lock = "version=1\n[minecraft]\nid='1.21.1'\nsha1=''\n";
+    fs::write(root.join("mcv.lock"), lock).unwrap();
+    invoke(
+        root,
+        root,
+        &["pin", "1.21.1", "--loader", "none", "--lock"],
+        false,
+    );
+    assert_eq!(fs::read_to_string(&declaration).unwrap(), modified);
+    assert_eq!(fs::read_to_string(root.join("mcv.lock")).unwrap(), lock);
+}
+
+#[test]
 fn selectors_reuse_only_the_matching_concrete_resolution() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

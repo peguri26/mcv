@@ -18,6 +18,7 @@ use crate::server_pack::utils::{safe_destination, validate_relative_path};
 
 mod upgrade;
 pub use upgrade::upgrade_zip;
+pub(crate) use upgrade::{Operation, commit_transaction, require_no_pending_upgrade};
 
 const MODRINTH_API: &str = "https://api.modrinth.com/v2";
 

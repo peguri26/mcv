@@ -8,6 +8,7 @@ use crate::core::config::Config;
 use crate::core::instance::Instance;
 use crate::core::lock::Lock;
 use crate::mc::manifest::{VersionManifest, resolve_version};
+use crate::mc::modsync::{ModSync, SyncPlan};
 use crate::mc::plan::declaration_delta;
 use crate::mc::resolve::{Target, Upgrade};
 use crate::net::download::Downloader;
@@ -24,13 +25,23 @@ pub struct Options<'a> {
 
 pub async fn run(opts: &Options<'_>) -> Result<()> {
     let dir = std::env::current_dir()?;
+    let _guard = (!opts.dry_run)
+        .then(|| crate::server_pack::utils::OutputLock::acquire(&dir))
+        .transpose()?;
     let inst = Instance::load(&dir)?;
     let cfg = Config::load()?;
     let dl = Downloader::new(&cfg);
     let prerelease = super::lock::parse_prerelease(opts.prerelease)?;
 
     let target = Target {
-        minecraft: canonical_mc(&dl, opts.mc).await?,
+        minecraft: if opts.mc == inst.instance.minecraft
+            && !crate::mc::version::is_selector(opts.mc)
+        {
+            crate::mc::version::validate_version_id(opts.mc)?;
+            opts.mc.to_owned()
+        } else {
+            canonical_mc(&dl, opts.mc).await?
+        },
         loader: opts
             .loader
             .map(str::to_string)
@@ -41,59 +52,73 @@ pub async fn run(opts: &Options<'_>) -> Result<()> {
         with_dependencies: true,
     };
 
-    if opts.dry_run {
+    let updated = declaration_delta(&inst, &target);
+    let next = updated.as_ref().unwrap_or(&inst);
+    if (opts.dry_run || opts.lock) && target.loader == "none" && !next.dependencies.is_empty() {
+        anyhow::bail!("instance has no mod loader configured, no mods to lock");
+    }
+    // Resolve first. A rejected pin must not publish a new declaration with the old lock.
+    let prepared = if opts.dry_run || opts.lock {
         let lock = Lock::load_or_new(&dir)?;
         let plan = super::lock::plan_for(
             &dir,
-            &inst,
+            next,
             &lock,
             &target,
             crate::mc::index::Budget::default(),
         )
         .await?;
         super::lock::report(&plan, &target, opts.json);
-        return match plan.complete {
-            true => Ok(()),
-            false => anyhow::bail!("nothing was written"),
-        };
-    }
-
-    // The declaration is the only thing that changes here, so a pin that changes nothing is a
-    // no-op rather than a re-resolution.
-    match declaration_delta(&inst, &target) {
-        Some(updated) => {
-            std::fs::copy(dir.join("mcv.toml"), dir.join("mcv.toml.bak")).ok();
-            if dir.join("mcv.lock").exists() {
-                std::fs::copy(dir.join("mcv.lock"), dir.join("mcv.lock.bak")).ok();
-            }
-            updated.save(&dir)?;
-            crate::util::info(format!(
-                "pinned minecraft {} ({})",
-                target.minecraft, target.loader
-            ));
+        if !plan.complete {
+            anyhow::bail!("nothing was written");
         }
-        None => crate::util::info(format!(
-            "already pinned to minecraft {} ({})",
-            target.minecraft, target.loader
-        )),
+        if opts.dry_run {
+            return Ok(());
+        }
+        Some(super::lock::prepare_lock(&dir, next, lock, &plan, &target).await?)
+    } else {
+        None
+    };
+
+    if updated.is_some() {
+        super::backup_metadata(&dir, "mcv.toml")?;
+        if dir.join("mcv.lock").try_exists()? {
+            super::backup_metadata(&dir, "mcv.lock")?;
+        }
+    }
+    if let Some(lock) = prepared {
+        ModSync::apply_changes(
+            &dl,
+            &dir,
+            &SyncPlan::metadata_only(lock),
+            updated.as_ref(),
+            None,
+        )
+        .await?;
+    } else if let Some(updated) = &updated {
+        updated.save(&dir)?;
     }
 
-    if opts.lock {
-        let inst = Instance::load(&dir)?;
-        let lock = Lock::load_or_new(&dir)?;
-        let lock_opts = super::lock::Options {
-            check: false,
-            upgrade: false,
-            upgrade_package: None,
-            prerelease: opts.prerelease,
-            exclude_newer: opts.exclude_newer,
-            force: false,
-            no_fetch: false,
-            json: opts.json,
-        };
-        super::lock::solve_and_write(&dir, &inst, lock, prerelease, &lock_opts).await?;
+    if opts.json {
+        if !opts.lock {
+            println!(
+                "{}",
+                serde_json::json!({"changed":updated.is_some(),"minecraft":target.minecraft,"loader":target.loader})
+            );
+        }
     } else {
-        crate::util::info("mcv.lock is now out of date (run 'mcv lock')");
+        let action = if updated.is_some() {
+            "pinned"
+        } else {
+            "already pinned to"
+        };
+        crate::util::info(format!(
+            "{action} minecraft {} ({})",
+            target.minecraft, target.loader
+        ));
+        if updated.is_some() && !opts.lock {
+            crate::util::info("mcv.lock is now out of date (run 'mcv lock')");
+        }
     }
     Ok(())
 }

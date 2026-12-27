@@ -12,6 +12,9 @@ use crate::net::download::Downloader;
 /// `--dry-run` reports what would happen without touching disk.
 pub async fn run(dry_run: bool, locked: bool) -> Result<()> {
     let dir = std::env::current_dir()?;
+    let _guard = (!dry_run)
+        .then(|| crate::server_pack::utils::OutputLock::acquire(&dir))
+        .transpose()?;
     let inst = Instance::load(&dir)?;
     let lock = Lock::load(&dir)?;
     let cfg = Config::load()?;
@@ -32,7 +35,7 @@ pub async fn run(dry_run: bool, locked: bool) -> Result<()> {
 
     let plan = ModSync::plan_sync(&dir, &lock, SideFilter::All)?;
     plan.ensure_repairable()?;
-    if plan.to_download.is_empty() && plan.to_delete.is_empty() {
+    if plan.to_download.is_empty() && plan.to_delete.is_empty() && lock.superseded.is_empty() {
         crate::util::info("all mods are up to date and in sync");
         return Ok(());
     }

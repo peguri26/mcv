@@ -435,11 +435,11 @@ fn write_metadata(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-struct Operation {
-    relative: PathBuf,
-    expected: Option<String>,
-    staged: Option<(PathBuf, String)>,
-    metadata: bool,
+pub(crate) struct Operation {
+    pub(crate) relative: PathBuf,
+    pub(crate) expected: Option<String>,
+    pub(crate) staged: Option<(PathBuf, String)>,
+    pub(crate) metadata: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -505,7 +505,7 @@ fn prepare_recovery_manifest(
     Ok(())
 }
 
-fn require_no_pending_upgrade(dir: &Path) -> Result<()> {
+pub(crate) fn require_no_pending_upgrade(dir: &Path) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry
@@ -592,7 +592,9 @@ fn commit(
             }
             let backup = present.map(|_| backups.join(index.to_string()));
             if let Some(path) = &backup {
-                fs::rename(&dest, path)?;
+                fs::rename(&dest, path).with_context(|| {
+                    format!("Could not move {} to transaction backup", dest.display())
+                })?;
             }
             journal.push(Journal {
                 dest: dest.clone(),
@@ -654,7 +656,11 @@ fn commit(
     Ok(())
 }
 
-fn commit_transaction(dir: &Path, transaction: tempfile::TempDir, ops: &[Operation]) -> Result<()> {
+pub(crate) fn commit_transaction(
+    dir: &Path,
+    transaction: tempfile::TempDir,
+    ops: &[Operation],
+) -> Result<()> {
     if let Err(error) = commit(dir, transaction.path(), ops, None) {
         if error.downcast_ref::<RollbackIncomplete>().is_some() {
             let recovery = transaction.keep();
@@ -789,7 +795,6 @@ pub(super) async fn install_plan(
     // Conflict detection and transfers above write nothing into the instance.
     // Once locked, recheck every original path before publishing any new data.
     let _lock = OutputLock::acquire(dir)?;
-    require_no_pending_upgrade(dir)?;
     plan.validate_output(dir)?;
     verify_install_snapshot(dir, &checked)?;
     let (instance, mut lock) = plan.instance_and_lock(&stage, &receipts)?;
@@ -856,18 +861,11 @@ pub async fn upgrade_zip(dl: &Downloader, dir: &Path, archive: &Path, dry_run: b
             "Cannot start pack upgrade: check for an active operation or an unfinished upgrade before removing a stale .mcvx.lock"
         })?)
     };
-    require_no_pending_upgrade(dir)?;
     let instance_bytes = read_control(dir, INSTANCE)?.context("Missing mcv.toml")?;
     let lock_bytes = read_control(dir, LOCK)?.context("Missing mcv.lock")?;
     let receipt_bytes = read_control(dir, STATE_FILE)?;
     let old_inst = Instance::load(dir)?;
     let old_lock = Lock::load(dir)?;
-    if old_lock.version != 1 {
-        bail!(
-            "Unsupported pack lock schema {}; refusing to downgrade",
-            old_lock.version
-        );
-    }
     let old_identity = old_inst
         .modpack
         .as_ref()
@@ -1609,7 +1607,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("Unsupported pack lock schema"), "{error}");
+            assert!(error.contains("Unsupported mcv.lock version"), "{error}");
             assert_eq!(files(&dir), before);
         }
         lock.version = 1;

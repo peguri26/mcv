@@ -91,16 +91,19 @@ fn default_both() -> String {
 }
 
 impl LockedMod {
+    pub(crate) fn relative_name(&self) -> String {
+        if self.path.is_empty() {
+            self.filename.clone()
+        } else {
+            format!("{}/{}", self.path, self.filename)
+        }
+    }
+
     pub fn relative_path(&self) -> Result<PathBuf> {
         if self.filename.contains(['/', '\\']) {
             bail!("Locked filename must be a single safe path component");
         }
-        let name = if self.path.is_empty() {
-            self.filename.clone()
-        } else {
-            format!("{}/{}", self.path, self.filename)
-        };
-        validate_relative_path(&name)
+        validate_relative_path(&self.relative_name())
     }
 
     pub fn destination(&self, dir: &Path) -> Result<PathBuf> {
@@ -110,6 +113,13 @@ impl LockedMod {
     pub fn is_curseforge(&self) -> bool {
         crate::mc::source::parse_project(&self.project_id).0
             == crate::mc::source::SourceId::CurseForge
+    }
+
+    pub fn server_unsupported(&self) -> bool {
+        match self.server_env.as_deref() {
+            Some(value) => value == "unsupported",
+            None => self.side == "client",
+        }
     }
 
     pub fn can_download(&self) -> bool {
@@ -223,6 +233,12 @@ impl Lock {
     /// Legacy root-level entries are represented by path="" and a single filename.
     pub fn validate(&self, dir: &Path) -> Result<()> {
         check_output_root(dir)?;
+        if self.version != 1 {
+            bail!(
+                "Unsupported mcv.lock version {} (refusing to downgrade)",
+                self.version
+            );
+        }
         check_sha1(&self.minecraft.sha1)?;
         if !self.minecraft.id.is_empty() {
             if self.minecraft.id.contains(['/', '\\']) {
