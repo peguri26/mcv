@@ -46,7 +46,8 @@ pub async fn run(
 
     // Updating mods *is* `mcv lock --upgrade` plus `mcv sync`: one resolver, uv's name for it.
     let target = crate::mc::resolve::Target {
-        minecraft: inst.instance.minecraft.clone(),
+        minecraft: crate::mc::version::solve_minecraft(&dl, &inst.instance.minecraft, &lock)
+            .await?,
         loader: inst.instance.loader.clone(),
         prerelease: crate::mc::resolve::Prerelease::IfNecessary,
         exclude_newer: None,
@@ -181,8 +182,10 @@ async fn update_mc(dl: &Downloader, dir: &std::path::Path, check: bool) -> Resul
         serde_json::from_str(&text).context("failed to parse version manifest")?;
     let latest_release = manifest.latest.release.clone();
 
-    let current = &inst.instance.minecraft;
-    if current == &latest_release {
+    let lock = Lock::load_or_new(dir)?;
+    let current = crate::mc::version::locked_selection(&inst.instance.minecraft, &lock)
+        .unwrap_or(&inst.instance.minecraft);
+    if current == latest_release {
         crate::util::info(format!(
             "Minecraft is already at latest release ({current})"
         ));
@@ -224,7 +227,10 @@ async fn update_loader(dl: &Downloader, dir: &std::path::Path, check: bool) -> R
         anyhow::bail!("instance has no mod loader configured (loader = 'none')");
     }
 
-    let manifest = crate::mc::version::ensure_manifest(dl, &inst.instance.minecraft, None).await?;
+    let lock = Lock::load_or_new(dir)?;
+    let spec = crate::mc::version::locked_selection(&inst.instance.minecraft, &lock)
+        .unwrap_or(&inst.instance.minecraft);
+    let manifest = crate::mc::version::ensure_manifest(dl, spec, None).await?;
     let mc = &manifest.id;
     let latest = crate::mc::version::latest_loader_version(dl, mc, loader)
         .await

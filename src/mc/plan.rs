@@ -70,6 +70,7 @@ impl TargetPlan {
         TargetPlan {
             mods,
             solve: SolveLock {
+                minecraft_spec: None,
                 loader: target.loader.clone(),
                 prerelease: prerelease_name(target.prerelease).to_string(),
                 // Which routes answered is a property of the installation, not of the target, so the
@@ -277,7 +278,13 @@ pub fn lock_unverifiable(inst: &Instance, lock: &Lock) -> Option<String> {
 /// This is uv's `--check`: only the declaration and its constraints decide, so **a newly released
 /// mod version does not make a lock stale**. Entirely offline, which is what lets it gate CI.
 pub fn lock_staleness(inst: &Instance, lock: &Lock, request: &SolveRequest) -> Option<String> {
-    if lock.minecraft.id != inst.instance.minecraft {
+    let spec = &inst.instance.minecraft;
+    let matches = if crate::mc::version::is_selector(spec) {
+        crate::mc::version::locked_selection(spec, lock).is_some()
+    } else {
+        lock.minecraft.id == *spec
+    };
+    if !matches {
         return Some(format!(
             "lock targets minecraft {}, the instance declares {}",
             lock.minecraft.id, inst.instance.minecraft
@@ -367,9 +374,8 @@ fn prerelease_name(prerelease: Prerelease) -> &'static str {
 /// Changing the target clears `loader_version`: the pinned loader version belongs to the old
 /// Minecraft version, and the command re-pins it for the new one.
 pub fn declaration_delta(inst: &Instance, target: &Target) -> Option<Instance> {
-    let unchanged = inst.instance.minecraft == target.minecraft
-        && inst.instance.loader == target.loader
-        && inst.instance.loader_version.is_none();
+    let unchanged =
+        inst.instance.minecraft == target.minecraft && inst.instance.loader == target.loader;
     if unchanged {
         return None;
     }
@@ -663,6 +669,13 @@ mod tests {
     }
 
     #[test]
+    fn same_pin_keeps_the_exact_loader_build() {
+        let mut inst = Instance::new("t".into(), "1.21.5".into(), "fabric".into());
+        inst.instance.loader_version = Some("0.16.9".into());
+        assert!(declaration_delta(&inst, &target()).is_none());
+    }
+
+    #[test]
     fn pinning_a_new_target_clears_the_loader_version() {
         let mut inst = Instance::new(
             "test".to_string(),
@@ -913,6 +926,7 @@ mod tests {
         let mut lock = empty_lock();
         lock.minecraft.id = "1.21.5".to_string();
         lock.solve = Some(SolveLock {
+            minecraft_spec: None,
             loader: "fabric".to_string(),
             prerelease: "if-necessary".to_string(),
             routes: Vec::new(),
@@ -1125,6 +1139,7 @@ mod tests {
         let inst = inst_with(&[("sodium", "*")]);
         let mut lock = current_lock();
         lock.solve = Some(SolveLock {
+            minecraft_spec: None,
             loader: "fabric".to_string(),
             prerelease: "allow".to_string(),
             routes: Vec::new(),

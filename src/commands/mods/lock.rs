@@ -135,8 +135,10 @@ pub async fn solve_and_write(
     if inst.instance.loader == "none" && !inst.dependencies.is_empty() {
         bail!("instance has no mod loader configured, no mods to lock");
     }
+    let dl = Downloader::new(&Config::load()?);
     let target = Target {
-        minecraft: inst.instance.minecraft.clone(),
+        minecraft: crate::mc::version::solve_minecraft(&dl, &inst.instance.minecraft, &lock)
+            .await?,
         loader: inst.instance.loader.clone(),
         prerelease,
         exclude_newer: opts.exclude_newer.map(str::to_string),
@@ -216,6 +218,7 @@ pub(super) async fn prepare_lock(
     // `Source::capabilities` describes what each route *can* answer, and this records what actually
     // did, which is what makes an inherited lock reviewable.
     let mut solve = plan.solve.clone();
+    solve.minecraft_spec = Some(inst.instance.minecraft.clone());
     solve.routes = crate::mc::source::route_specs(dl.curseforge.route);
     lock.solve = Some(solve);
     lock.mods = mods;

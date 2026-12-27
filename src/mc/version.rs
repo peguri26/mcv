@@ -14,6 +14,43 @@ use crate::net::download::{Downloader, Job};
 
 pub const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
+pub(crate) fn is_selector(spec: &str) -> bool {
+    matches!(spec, "latest-release" | "latest-snapshot") || spec.ends_with(".x")
+}
+
+/// A selector and the concrete version it resolved to form one lock input.
+/// Changing the selector must not accidentally reuse a different target.
+pub(crate) fn locked_selection<'a>(
+    spec: &str,
+    lock: &'a crate::core::lock::Lock,
+) -> Option<&'a str> {
+    let id = lock.minecraft.id.as_str();
+    (is_selector(spec)
+        && !id.is_empty()
+        && !is_selector(id)
+        && lock.solve.as_ref()?.minecraft_spec.as_deref() == Some(spec)
+        && spec
+            .strip_suffix(".x")
+            .is_none_or(|prefix| crate::mc::manifest::matches_series(id, prefix)))
+    .then_some(id)
+}
+
+pub(crate) async fn solve_minecraft(
+    dl: &Downloader,
+    spec: &str,
+    lock: &crate::core::lock::Lock,
+) -> Result<String> {
+    if !is_selector(spec) {
+        validate_version_id(spec)?;
+        return Ok(spec.to_owned());
+    }
+    if let Some(id) = locked_selection(spec, lock) {
+        return Ok(id.to_owned());
+    }
+    let manifest: VersionManifest = serde_json::from_str(&dl.get_text(MANIFEST_URL).await?)?;
+    Ok(resolve_version(&manifest, spec, None)?.id.clone())
+}
+
 /// Fetch only the verified version manifest, for both clients and dedicated servers.
 pub async fn ensure_manifest(
     dl: &Downloader,

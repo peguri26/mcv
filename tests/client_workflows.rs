@@ -22,6 +22,45 @@ fn query(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn selectors_reuse_only_the_matching_concrete_resolution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(
+        root,
+        root,
+        &["init", "--mc", "latest-release", "--loader", "fabric"],
+        true,
+    );
+    let lock = "version=1\n[minecraft]\nid='1.21.1'\nsha1=''\n[solve]\nloader='fabric'\nminecraft_spec='latest-release'\n";
+    fs::write(root.join("mcv.lock"), lock).unwrap();
+    assert_eq!(
+        query(root, &["lock", "--check", "--json"])["state"],
+        "current"
+    );
+    assert_eq!(
+        query(root, &["update", "--check", "--json"])["target"]["minecraft"],
+        "1.21.1"
+    );
+    invoke(root, root, &["sync", "--locked", "--dry-run"], true);
+    let declaration = root.join("mcv.toml");
+    let original = fs::read_to_string(&declaration).unwrap();
+    fs::write(&declaration, original.replace("latest-release", "1.20.x")).unwrap();
+    for recorded in ["latest-release", "1.20.x"] {
+        fs::write(
+            root.join("mcv.lock"),
+            lock.replace("latest-release", recorded),
+        )
+        .unwrap();
+        let output = invoke(root, root, &["lock", "--check", "--json"], false);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["state"],
+            "stale"
+        );
+        invoke(root, root, &["sync", "--locked", "--dry-run"], false);
+    }
+}
+
+#[test]
 fn tree_keeps_equal_slugs_in_different_registries_separate() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
