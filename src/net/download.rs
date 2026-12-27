@@ -309,11 +309,12 @@ impl Downloader {
                 if mirrored && attempt > 0 {
                     continue;
                 }
+                // Resolution may be producing a JSON report on stdout.
                 if mirrored {
                     let source = mirror_source_name(target).unwrap_or("Configured mirror");
-                    crate::util::info(format!("download source: {source} ({})", safe_host(target)));
+                    eprintln!("info: download source: {source} ({})", safe_host(target));
                 } else if targets.len() > 1 && attempt == 0 {
-                    crate::util::info(format!("download source: official ({})", safe_host(target)));
+                    eprintln!("info: download source: official ({})", safe_host(target));
                 }
                 let result = async {
                     let response = artifact::fetch_download(&self.client, target, access).await?;

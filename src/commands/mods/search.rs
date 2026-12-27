@@ -38,7 +38,7 @@ pub async fn run(
     let mut installed_slugs = HashSet::new();
     if let Some(l) = &lock {
         for m in &l.mods {
-            installed_slugs.insert(m.slug.clone());
+            installed_slugs.insert(m.key());
         }
     }
 
@@ -47,23 +47,25 @@ pub async fn run(
 
     // 自动检测实例配置（loader & mc）
     let (current_loader, current_mc) =
-        resolve_filters(&dl, inst.as_ref(), lock.as_ref(), loader, mc).await;
+        resolve_filters(&dl, inst.as_ref(), lock.as_ref(), loader, mc).await?;
 
-    if let Some(inst) = &inst {
+    if !json {
+        if let Some(inst) = &inst {
+            crate::util::info(format!(
+                "detected instance '{}' (mc={}, loader={})",
+                inst.instance.name,
+                current_mc.as_deref().unwrap_or("any"),
+                current_loader.as_deref().unwrap_or("any")
+            ));
+        }
+
         crate::util::info(format!(
-            "detected instance '{}' (mc={}, loader={})",
-            inst.instance.name,
+            "searching Modrinth (mc={}, loader={})...",
             current_mc.as_deref().unwrap_or("any"),
             current_loader.as_deref().unwrap_or("any")
         ));
     }
-
     let q = initial_query.unwrap_or_default();
-    crate::util::info(format!(
-        "searching Modrinth (mc={}, loader={})...",
-        current_mc.as_deref().unwrap_or("any"),
-        current_loader.as_deref().unwrap_or("any")
-    ));
     let hits = modrinth::search_mods(
         &dl,
         &q,
@@ -192,7 +194,7 @@ async fn resolve_filters(
     lock: Option<&Lock>,
     cli_loader: Option<String>,
     cli_mc: Option<String>,
-) -> (Option<String>, Option<String>) {
+) -> Result<(Option<String>, Option<String>)> {
     let loader = match cli_loader.as_deref() {
         Some("all") => None,
         Some(l) => Some(l.to_string()),
@@ -205,38 +207,20 @@ async fn resolve_filters(
         }),
     };
 
-    let mc = match cli_mc.as_deref() {
+    let spec = cli_mc
+        .as_deref()
+        .or_else(|| inst.map(|i| i.instance.minecraft.as_str()));
+    let mc = match spec {
         Some("all") => None,
-        Some(m) => Some(m.to_string()),
-        None => {
-            if let Some(l) = lock
-                && !l.minecraft.id.is_empty()
-            {
-                Some(l.minecraft.id.clone())
-            } else if let Some(i) = inst {
-                Some(resolve_concrete_mc(dl, &i.instance.minecraft).await)
-            } else {
-                None
-            }
-        }
+        Some(raw) => Some(
+            crate::mc::version::solve_minecraft(dl, raw, lock.unwrap_or(&Lock::new("", "")))
+                .await?,
+        ),
+        None => lock
+            .map(|l| l.minecraft.id.clone())
+            .filter(|id| !id.is_empty() && !crate::mc::version::is_selector(id)),
     };
-
-    (loader, mc)
-}
-
-async fn resolve_concrete_mc(dl: &Downloader, raw: &str) -> String {
-    if raw == "latest-release" || raw == "latest-snapshot" || raw.ends_with(".x") {
-        const MANIFEST_URL: &str =
-            "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
-        if let Ok(text) = dl.get_text(MANIFEST_URL).await
-            && let Ok(manifest) =
-                serde_json::from_str::<crate::mc::manifest::VersionManifest>(&text)
-            && let Ok(v) = crate::mc::manifest::resolve_version(&manifest, raw, None)
-        {
-            return v.id.clone();
-        }
-    }
-    raw.to_string()
+    Ok((loader, mc))
 }
 
 // ---------- Interactive TUI Engine ----------
@@ -278,7 +262,8 @@ struct AppState {
     installed: HashSet<String>,
     /// Slugs marked for install with [Space], in the order they were picked.
     marked: Vec<String>,
-    marked_set: HashSet<String>,
+    /// Keep project IDs even after replacing the current page of hits.
+    marked_ids: HashMap<String, String>,
     loader: Option<String>,
     mc: Option<String>,
     status_msg: String,
@@ -326,7 +311,7 @@ async fn run_tui(
         selected_index: 0,
         installed,
         marked: Vec::new(),
-        marked_set: HashSet::new(),
+        marked_ids: HashMap::new(),
         loader,
         mc,
         status_msg: String::new(),
@@ -469,11 +454,13 @@ fn toggle_mark(state: &mut AppState) {
         return;
     };
     let slug = hit.slug.clone();
-    if state.marked_set.remove(&slug) {
+    if state.marked_ids.remove(&slug).is_some() {
         state.marked.retain(|s| s != &slug);
         state.status_msg = format!("deselected {slug} ({} selected)", state.marked.len());
     } else {
-        state.marked_set.insert(slug.clone());
+        state
+            .marked_ids
+            .insert(slug.clone(), hit.project_id.clone());
         state.marked.push(slug.clone());
         state.status_msg = format!("selected {slug} ({} selected)", state.marked.len());
     }
@@ -485,33 +472,15 @@ fn toggle_mark(state: &mut AppState) {
 /// it becomes the install plan for the whole selection. Unknown roots are fetched in the
 /// background so the tree fills in without blocking input.
 fn sync_dep_fetches(state: &mut AppState, dl: &Downloader, tx: &mpsc::UnboundedSender<DepUpdate>) {
-    let mut roots: Vec<String> = Vec::new();
-    let marked_ids: Vec<String> = state
-        .hits
+    let mut roots = state
+        .marked
         .iter()
-        .filter(|h| state.marked_set.contains(&h.slug))
-        .map(|h| h.project_id.clone())
-        .collect();
-    // Slugs marked from an earlier search may no longer be in `hits`; fall back to the cache.
-    for slug in &state.marked {
-        if state
-            .hits
-            .iter()
-            .any(|h| &h.slug == slug || state.marked_set.contains(&h.slug))
-        {
-            continue;
-        }
-        if let Some((pid, _)) = state.dep_cache.iter().find(|(_, info)| &info.slug == slug) {
-            roots.push(pid.clone());
-        }
-    }
-
-    if marked_ids.is_empty() && roots.is_empty() {
-        if let Some(hit) = state.hits.get(state.selected_index) {
-            roots.push(hit.project_id.clone());
-        }
-    } else {
-        roots.extend(marked_ids);
+        .filter_map(|slug| state.marked_ids.get(slug).cloned())
+        .collect::<Vec<_>>();
+    if state.marked.is_empty()
+        && let Some(hit) = state.hits.get(state.selected_index)
+    {
+        roots.push(hit.project_id.clone());
     }
 
     // Highlighted project first so the preview stays predictable
@@ -720,7 +689,7 @@ fn render_ui(f: &mut ratatui::Frame, state: &AppState) {
         .map(|(i, hit)| {
             let is_selected = i == state.selected_index;
             let is_inst = state.installed.contains(&hit.slug);
-            let is_marked = state.marked_set.contains(&hit.slug);
+            let is_marked = state.marked_ids.contains_key(&hit.slug);
 
             let mut header_spans = vec![
                 Span::styled(
@@ -1098,7 +1067,7 @@ fn dep_tree_lines(state: &AppState, max_rows: usize) -> Vec<Line<'static>> {
     out.push(summary_line(state, &roots));
     if !state.marked.is_empty() {
         let missing = state
-            .marked_set
+            .marked
             .iter()
             .filter(|s| !state.installed.contains(*s))
             .count();
@@ -1157,7 +1126,7 @@ fn push_dep_lines(
         ("✗", Color::Red, "no compatible version")
     } else if !info.slug.is_empty() && state.installed.contains(&info.slug) {
         ("✓", Color::Green, "installed")
-    } else if !info.slug.is_empty() && state.marked_set.contains(&info.slug) {
+    } else if !info.slug.is_empty() && state.marked_ids.contains_key(&info.slug) {
         ("✚", Color::Cyan, "also selected")
     } else {
         match dep_type {
@@ -1265,7 +1234,7 @@ fn summary_line(state: &AppState, roots: &[String]) -> Line<'static> {
             broken += 1;
         } else if state.installed.contains(&node.slug) {
             already += 1;
-        } else if state.marked_set.contains(&node.slug) {
+        } else if state.marked_ids.contains_key(&node.slug) {
             queued += 1;
         }
         if dep_type == "optional" {
@@ -1339,7 +1308,7 @@ mod tests {
             selected_index: 0,
             installed: HashSet::new(),
             marked: Vec::new(),
-            marked_set: HashSet::new(),
+            marked_ids: HashMap::new(),
             loader: Some("fabric".to_string()),
             mc: Some("1.21.1".to_string()),
             status_msg: String::new(),
@@ -1384,7 +1353,7 @@ mod tests {
         let mut state = base_state();
         toggle_mark(&mut state);
         assert_eq!(state.marked, vec!["modmenu"]);
-        assert!(state.marked_set.contains("modmenu"));
+        assert!(state.marked_ids.contains_key("modmenu"));
 
         state.selected_index = 1;
         toggle_mark(&mut state);
@@ -1393,7 +1362,28 @@ mod tests {
         state.selected_index = 0;
         toggle_mark(&mut state);
         assert_eq!(state.marked, vec!["sodium"]);
-        assert!(!state.marked_set.contains("modmenu"));
+        assert!(!state.marked_ids.contains_key("modmenu"));
+    }
+
+    #[test]
+    fn preview_keeps_all_marks_across_searches_before_metadata_arrives() {
+        let mut state = base_state();
+        let (tx, _rx) = mpsc::unbounded_channel::<DepUpdate>();
+        let dl = Downloader::new(&Config::default());
+        state
+            .loading_roots
+            .extend(["mOgUt4GM".to_owned(), "AANobbMI".to_owned()]);
+        toggle_mark(&mut state);
+        state.hits = vec![hit("sodium", "AANobbMI", "Sodium")];
+        sync_dep_fetches(&mut state, &dl, &tx);
+        assert_eq!(state.dep_roots, ["mOgUt4GM"]);
+        toggle_mark(&mut state);
+        sync_dep_fetches(&mut state, &dl, &tx);
+        assert_eq!(state.marked, ["modmenu", "sodium"]);
+        assert_eq!(state.dep_roots, ["AANobbMI", "mOgUt4GM"]);
+        toggle_mark(&mut state);
+        sync_dep_fetches(&mut state, &dl, &tx);
+        assert_eq!(state.dep_roots, ["mOgUt4GM"]);
     }
 
     #[test]
@@ -1410,7 +1400,9 @@ mod tests {
         state.dep_roots = vec!["mOgUt4GM".to_string()];
         state.installed.insert("fabric-api".to_string());
         state.marked.push("cloth-config".to_string());
-        state.marked_set.insert("cloth-config".to_string());
+        state
+            .marked_ids
+            .insert("cloth-config".to_string(), "9s6osm5g".to_string());
         state.dep_cache.insert(
             "mOgUt4GM".to_string(),
             dep(

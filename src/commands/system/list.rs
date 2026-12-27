@@ -32,7 +32,7 @@ pub async fn versions(json: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn instances(json: bool) -> Result<()> {
+fn registered_instances() -> Result<Vec<(std::path::PathBuf, Instance)>> {
     let mut reg = crate::core::registry::InstanceRegistry::load()?;
     let dirs = reg.active_dirs();
 
@@ -51,18 +51,26 @@ pub async fn instances(json: bool) -> Result<()> {
         list.push((cur_dir, cur_inst));
     }
 
-    if json {
-        let items: Vec<serde_json::Value> = list
-            .iter()
-            .map(|(d, inst)| {
-                serde_json::json!({
-                    "path": d.display().to_string(),
-                    "name": inst.instance.name,
-                    "minecraft": inst.instance.minecraft,
-                    "loader": inst.instance.loader,
-                })
+    Ok(list)
+}
+
+fn instances_json(list: &[(std::path::PathBuf, Instance)]) -> Vec<serde_json::Value> {
+    list.iter()
+        .map(|(d, inst)| {
+            serde_json::json!({
+                "path": d.display().to_string(),
+                "name": inst.instance.name,
+                "minecraft": inst.instance.minecraft,
+                "loader": inst.instance.loader,
             })
-            .collect();
+        })
+        .collect()
+}
+
+pub async fn instances(json: bool) -> Result<()> {
+    let list = registered_instances()?;
+    if json {
+        let items = instances_json(&list);
         println!("{}", serde_json::to_string_pretty(&items)?);
         return Ok(());
     }
@@ -90,16 +98,8 @@ pub async fn instances(json: bool) -> Result<()> {
 pub async fn all(json: bool) -> Result<()> {
     if json {
         let versions = cached_versions();
-        let dir = std::env::current_dir()?;
-        let inst = Instance::load(&dir).ok().map(|i| {
-            serde_json::json!({
-                "path": dir.display().to_string(),
-                "name": i.instance.name,
-                "minecraft": i.instance.minecraft,
-                "loader": i.instance.loader,
-            })
-        });
-        let out = serde_json::json!({ "versions": versions, "instances": inst });
+        let instances = instances_json(&registered_instances()?);
+        let out = serde_json::json!({ "versions": versions, "instances": instances });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }

@@ -23,6 +23,76 @@ fn query(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn combined_json_lists_every_registered_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["one", "two"] {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        invoke(root, &dir, &["init", "--mc", "1.21.1"], true);
+    }
+    let all = query(root, &["list", "--json"]);
+    let instances = query(root, &["list", "instances", "--json"]);
+    assert_eq!(instances.as_array().unwrap().len(), 2);
+    assert_eq!(all["instances"], instances);
+}
+
+#[test]
+fn config_lists_active_options_without_proxy_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(root, root, &["config", "set", "log-level", "debug"], true);
+    let output = invoke(
+        root,
+        root,
+        &[
+            "config",
+            "set",
+            "proxy-url",
+            "http://user:test-password@example.invalid:8080",
+        ],
+        true,
+    );
+    assert!(!output.contains("test-password"));
+    let cfg = query(root, &["config", "list", "--json"]);
+    assert_eq!(cfg["log_level"], "debug");
+    assert!(
+        cfg["proxy_url"]
+            .as_str()
+            .unwrap()
+            .contains("example.invalid")
+    );
+    assert!(!cfg.to_string().contains("test-password"));
+    let text = invoke(root, root, &["config", "list"], true);
+    assert!(text.contains("log-level = debug") && text.contains("proxy-url = http"));
+    assert!(!text.contains("test-password"));
+    assert_eq!(
+        query(root, &["config", "get", "log-level", "--json"]),
+        "debug"
+    );
+}
+
+#[test]
+fn doctor_distinguishes_broken_metadata_from_absent_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(root, root, &["init", "--mc", "1.21.1"], true);
+    for file in ["mcv.lock", "mcv.toml"] {
+        fs::write(root.join(file), "bad = [").unwrap();
+        let report = query(root, &["doctor", "--json"]);
+        assert_eq!(report["ok"], false);
+        assert!(
+            report["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i.as_str().unwrap().contains(file))
+        );
+        fs::remove_file(root.join(file)).unwrap();
+    }
+}
+
+#[test]
 fn cache_prune_keeps_pinned_loader_chain_and_dry_run_leaves_everything_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -333,6 +403,31 @@ fn unfinished_transaction_blocks_mutation_and_stale_targets_block_exports() {
     assert_eq!(fs::read_to_string(root.join("mcv.lock")).unwrap(), lock);
     assert!(root.join("mods/old.jar").is_file());
     assert!(!root.join(".mcvx.lock").exists());
+}
+
+#[test]
+fn failed_json_search_prints_no_progress_to_stdout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(root, root, &["init", "--mc", "1.21.1"], true);
+    // A local proxy rejects CONNECT, so the search cannot reach the registry.
+    let proxy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    invoke(root, root, &["config", "set", "proxy-url", &url], true);
+    let (accepted, request) = std::sync::mpsc::channel();
+    let responder = std::thread::spawn(move || {
+        let (mut stream, _) = proxy.accept().unwrap();
+        accepted.send(()).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+    });
+    let stdout = invoke(root, root, &["search", "example", "--json"], false);
+    request
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("the search should reach the loopback proxy");
+    responder.join().unwrap();
+    assert!(stdout.is_empty(), "{stdout:?}");
 }
 
 #[test]
