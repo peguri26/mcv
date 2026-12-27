@@ -20,18 +20,52 @@ pub async fn dir() -> Result<()> {
 /// cache built moments ago is never thrown away by a stray `prune`. If no instance is
 /// registered the reference set is unknown, and versions/libraries are left alone entirely.
 pub async fn prune(dry_run: bool, older_than_days: u64) -> Result<()> {
+    let installers_dir = paths::cache_dir().join("installers");
+    let versions_dir = paths::versions_dir();
+    let libs_dir = paths::libraries_dir();
+    // Traversal starts at each of these directories. Checking the children
+    // alone cannot protect a root that is itself a link.
+    for root in [
+        &paths::cache_dir(),
+        &installers_dir,
+        &versions_dir,
+        &libs_dir,
+    ] {
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) if !meta.is_dir() => anyhow::bail!(
+                "Refusing to prune a linked or invalid cache directory: {}",
+                root.display()
+            ),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // Do not persist registry pruning on a preview. An unreadable declaration
+    // cannot prove that an artifact is unused.
+    let mut reg = InstanceRegistry::load()?;
+    let active_dirs = if dry_run {
+        reg.prune_stale();
+        reg.paths.iter().map(PathBuf::from).collect::<Vec<_>>()
+    } else {
+        reg.active_dirs()
+    };
+    let referenced = referenced_artifacts(&active_dirs)?;
     let mut freed_bytes = 0u64;
     let mut freed = 0usize;
 
     // 1. Installer working directories (NeoForge toolchain scratch, extracted blueprints)
-    let installers_dir = paths::cache_dir().join("installers");
     if installers_dir.is_dir() {
         for e in std::fs::read_dir(&installers_dir)? {
-            let p = e?.path();
+            let e = e?;
+            if !e.file_type()?.is_dir() {
+                continue;
+            }
+            let p = e.path();
             freed_bytes += dir_size(&p);
             freed += 1;
             if !dry_run {
-                let _ = std::fs::remove_dir_all(&p);
+                std::fs::remove_dir_all(&p)?;
             }
         }
     }
@@ -40,48 +74,52 @@ pub async fn prune(dry_run: bool, older_than_days: u64) -> Result<()> {
     let mut tmp_files = Vec::new();
     find_tmp_files(&paths::cache_dir(), &mut tmp_files);
     for tf in tmp_files {
-        if let Ok(meta) = std::fs::symlink_metadata(&tf) {
+        if (!tf.starts_with(&installers_dir) || tf.parent() == Some(installers_dir.as_path()))
+            && let Ok(meta) = std::fs::symlink_metadata(&tf)
+        {
             freed_bytes += meta.len();
             freed += 1;
             if !dry_run {
-                let _ = std::fs::remove_file(&tf);
+                std::fs::remove_file(&tf)?;
             }
         }
     }
 
-    // 3. Reference set from the instances the registry knows about
-    let mut reg = InstanceRegistry::load()?;
-    let active_dirs = reg.active_dirs();
-    let referenced = referenced_artifacts(&active_dirs);
-
-    if referenced.known_instances == 0 {
+    if referenced.incomplete {
+        crate::util::warn(
+            "unresolved Minecraft selector or incomplete version chain; skipping version and library pruning",
+        );
+    } else if active_dirs.is_empty() {
         crate::util::info(
             "no registered instance, so no cache entry can be proven unused: skipping version/library pruning",
         );
     } else {
         let cutoff = std::time::SystemTime::now()
-            .checked_sub(std::time::Duration::from_secs(older_than_days * 86_400))
+            .checked_sub(std::time::Duration::from_secs(
+                older_than_days.saturating_mul(86_400),
+            ))
             .unwrap_or(std::time::UNIX_EPOCH);
 
         // 3a. Version directories nothing inherits from
-        let versions_dir = paths::versions_dir();
         if versions_dir.is_dir() {
             for e in std::fs::read_dir(&versions_dir)? {
                 let e = e?;
                 let id = e.file_name().to_string_lossy().to_string();
-                if referenced.versions.contains(&id) || !older_than(&e.path(), cutoff) {
+                if !e.file_type()?.is_dir()
+                    || referenced.versions.contains(&id)
+                    || !older_than(&e.path(), cutoff)
+                {
                     continue;
                 }
                 freed_bytes += dir_size(&e.path());
                 freed += 1;
                 if !dry_run {
-                    let _ = std::fs::remove_dir_all(e.path());
+                    std::fs::remove_dir_all(e.path())?;
                 }
             }
         }
 
         // 3b. Library files no kept version declares
-        let libs_dir = paths::libraries_dir();
         if libs_dir.is_dir() {
             let mut candidates = Vec::new();
             collect_stale_libraries(&libs_dir, &referenced.libraries, cutoff, &mut candidates);
@@ -89,10 +127,12 @@ pub async fn prune(dry_run: bool, older_than_days: u64) -> Result<()> {
                 freed_bytes += size;
                 freed += 1;
                 if !dry_run {
-                    let _ = std::fs::remove_file(&path);
+                    std::fs::remove_file(&path)?;
                 }
             }
-            prune_empty_dirs(&libs_dir);
+            if !dry_run {
+                prune_empty_dirs(&libs_dir);
+            }
         }
     }
 
@@ -103,9 +143,9 @@ pub async fn prune(dry_run: bool, older_than_days: u64) -> Result<()> {
         if dry_run { " would be freed" } else { " freed" }
     ));
     crate::util::info(format!(
-        "cache directory: {} ({} registered instances; pruning unreferenced artifacts older than {older_than_days} days)",
+        "cache directory: {} ({} registered instances; minimum age {older_than_days} days)",
         paths::cache_dir().display(),
-        referenced.known_instances
+        active_dirs.len()
     ));
 
     Ok(())
@@ -113,46 +153,59 @@ pub async fn prune(dry_run: bool, older_than_days: u64) -> Result<()> {
 
 #[derive(Default)]
 struct Referenced {
-    known_instances: usize,
+    incomplete: bool,
     versions: HashSet<String>,
     /// Absolute paths of library files (both the content bucket and the flat Maven path)
     libraries: HashSet<PathBuf>,
-    /// Natives extraction directories
-    natives: HashSet<PathBuf>,
 }
 
 /// Walk every registered instance's version chain and collect the cache entries it needs.
-fn referenced_artifacts(active_dirs: &[PathBuf]) -> Referenced {
+fn referenced_artifacts(active_dirs: &[PathBuf]) -> Result<Referenced> {
     let mut out = Referenced::default();
 
     for dir in active_dirs {
-        let Ok(inst) = Instance::load(dir) else {
-            continue;
-        };
-        out.known_instances += 1;
-
+        let inst = Instance::load(dir)?.instance;
         let mut roots: Vec<String> = Vec::new();
-        if let Ok(lock) = Lock::load(dir) {
-            if !lock.minecraft.id.is_empty() {
-                roots.push(lock.minecraft.id.clone());
+        let lock = Lock::load_or_new(dir)?;
+        if crate::mc::version::is_selector(&inst.minecraft) {
+            let Some(id) = crate::mc::version::locked_selection(&inst.minecraft, &lock) else {
+                out.incomplete = true;
+                return Ok(out);
+            };
+            roots.push(id.to_string());
+        } else {
+            roots.push(inst.minecraft);
+            if !lock.minecraft.id.is_empty() && !crate::mc::version::is_selector(&lock.minecraft.id)
+            {
+                roots.push(lock.minecraft.id);
             }
-            // Mods live in the instance, but natives are extracted into the cache
-            for m in &lock.mods {
-                let _ = m;
-            }
-        }
-        if inst.instance.minecraft != "latest-release"
-            && inst.instance.minecraft != "latest-snapshot"
-        {
-            roots.push(inst.instance.minecraft.clone());
         }
         roots.sort();
         roots.dedup();
+        if inst.loader != "none" {
+            for mc in roots.clone() {
+                for (_, version, id) in
+                    crate::mc::version::installed_loader_profiles(&mc, &inst.loader)
+                {
+                    if inst
+                        .loader_version
+                        .as_ref()
+                        .is_none_or(|pin| pin == &version)
+                    {
+                        roots.push(id);
+                    }
+                }
+            }
+        }
 
         for root in roots {
             let Ok(chain) = crate::launch::load_chain(&root) else {
-                // Version not installed (or already pruned): keep the id reserved anyway
-                out.versions.insert(root.clone());
+                // A partially installed chain cannot prove that any library is unused.
+                if paths::versions_dir().join(&root).try_exists()? {
+                    out.incomplete = true;
+                    return Ok(out);
+                }
+                out.versions.insert(root);
                 continue;
             };
             for vj in &chain {
@@ -160,7 +213,6 @@ fn referenced_artifacts(active_dirs: &[PathBuf]) -> Referenced {
                 if let Some(parent) = &vj.inherits_from {
                     out.versions.insert(parent.clone());
                 }
-                out.natives.insert(paths::natives_dir().join(&vj.id));
 
                 for lib in &vj.libraries {
                     let Some(d) = &lib.downloads else {
@@ -190,7 +242,7 @@ fn referenced_artifacts(active_dirs: &[PathBuf]) -> Referenced {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Library files not in the reference set and older than the cutoff

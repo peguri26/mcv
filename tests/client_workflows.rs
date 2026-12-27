@@ -23,6 +23,65 @@ fn query(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn cache_prune_keeps_pinned_loader_chain_and_dry_run_leaves_everything_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(
+        root,
+        root,
+        &[
+            "init",
+            "--mc",
+            "1.21.1",
+            "--loader",
+            "fabric",
+            "--loader-version",
+            "0.16.0",
+        ],
+        true,
+    );
+    let cache = root.join(".mcv/cache");
+    let loader = "1.21.1-fabric-loader-0.16.0";
+    let lib = "net/fabricmc/loader/0.16.0.jar";
+    let profile = json!({"id":loader,"inheritsFrom":"1.21.1","libraries":[{"name":"net.fabricmc:loader:0.16.0","downloads":{"artifact":{"path":lib,"sha1":"","size":3,"url":"https://example.invalid/"}}}]});
+    for id in ["1.21.1", loader, "unrelated"] {
+        let path = cache.join("versions").join(id);
+        fs::create_dir_all(&path).unwrap();
+        let meta = if id == loader {
+            profile.clone()
+        } else {
+            json!({"id":id})
+        };
+        fs::write(path.join(format!("{id}.json")), meta.to_string()).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    let jar = cache.join("libraries").join(lib);
+    fs::create_dir_all(jar.parent().unwrap()).unwrap();
+    fs::write(&jar, b"jar").unwrap();
+    fs::File::open(&jar)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let empty = cache.join("libraries/empty");
+    fs::create_dir(&empty).unwrap();
+    let registry = root.join(".mcv/instances.toml");
+    let content = fs::read_to_string(&registry)
+        .unwrap()
+        .replace('[', "[\"/missing-instance-fixture\",");
+    fs::write(&registry, &content).unwrap();
+    invoke(root, root, &["cache", "prune", "--dry-run"], true);
+    assert!(empty.is_dir() && cache.join("versions/unrelated").exists());
+    assert_eq!(fs::read_to_string(&registry).unwrap(), content);
+    invoke(root, root, &["cache", "prune"], true);
+    assert!(!cache.join("versions/unrelated").exists());
+    assert!(cache.join("versions/1.21.1").is_dir());
+    assert!(cache.join("versions").join(loader).is_dir() && jar.is_file());
+}
+
+#[test]
 fn import_export_preserves_client_overrides_and_protects_sources() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -195,6 +254,55 @@ fn selectors_reuse_only_the_matching_concrete_resolution() {
         );
         invoke(root, root, &["sync", "--locked", "--dry-run"], false);
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn cache_prune_never_traverses_a_linked_root() {
+    for dir in ["", "installers", "versions", "libraries"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let external = root.join("outside-cache");
+        fs::create_dir_all(external.join("keep")).unwrap();
+        fs::write(external.join("keep/file.tmp"), "untouched").unwrap();
+        let mut link = root.join(".mcv/cache");
+        if !dir.is_empty() {
+            link.push(dir);
+        }
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        invoke(root, root, &["cache", "prune", "--dry-run"], false);
+        invoke(root, root, &["cache", "prune"], false);
+        assert_eq!(
+            fs::read_to_string(external.join("keep/file.tmp")).unwrap(),
+            "untouched"
+        );
+    }
+}
+
+#[test]
+fn unresolved_selector_does_not_prune_using_a_stale_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    invoke(
+        root,
+        root,
+        &["init", "--mc", "1.20.x", "--loader", "fabric"],
+        true,
+    );
+    fs::write(
+        root.join("mcv.lock"),
+        "version=1\n[minecraft]\nid='1.21.1'\nsha1=''\n[solve]\nminecraft_spec='latest-release'\n",
+    )
+    .unwrap();
+    let cache = root.join(".mcv/cache/versions/1.20.6");
+    fs::create_dir_all(&cache).unwrap();
+    fs::File::open(&cache)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    invoke(root, root, &["cache", "prune"], true);
+    assert!(cache.is_dir());
 }
 
 #[test]
